@@ -99,6 +99,7 @@ pub struct MarathonConfig {
     pub checkpoint_secs: u64,
     pub seed: u64,
     pub layer_spans: Vec<usize>,
+    pub max_window_k: usize,
     pub evolver_burst_secs: f64,
     pub ccd0_workers: usize,
     pub ccd1_workers: usize,
@@ -222,6 +223,7 @@ pub struct BasinQueue {
     cap: usize,
     inner: Mutex<BasinQueueInner>,
     unique_fed: AtomicU64,
+    consumed: AtomicU64,
 }
 
 struct BasinQueueInner {
@@ -240,7 +242,13 @@ impl BasinQueue {
                 max_seen: 250_000,
             }),
             unique_fed: AtomicU64::new(0),
+            consumed: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn cap(&self) -> usize {
+        self.cap
     }
 
     /// Resets queued basins and dedup table (used when rotating targets or landing a new record).
@@ -283,7 +291,11 @@ impl BasinQueue {
     /// Pops the freshest distinct basin (`LIFO` so CCD0 immediately attacks newly discovered diversity).
     pub fn pop_freshest(&self) -> Option<Network> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue.pop_back()
+        let item = g.queue.pop_back();
+        if item.is_some() {
+            self.consumed.fetch_add(1, Ordering::Relaxed);
+        }
+        item
     }
 
     pub fn len(&self) -> usize {
@@ -296,6 +308,10 @@ impl BasinQueue {
 
     pub fn unique_fed(&self) -> u64 {
         self.unique_fed.load(Ordering::Relaxed)
+    }
+
+    pub fn basins_consumed(&self) -> u64 {
+        self.consumed.load(Ordering::Relaxed)
     }
 }
 
@@ -410,16 +426,48 @@ pub fn write_marathon_checkpoint(
     Ok((json_path, txt_path, proof_path))
 }
 
+/// Estimates comparator count `k` inside a `WindowGeometry`.
+fn estimate_window_k(layers: &[Vec<crate::network::Comparator>], geom: &WindowGeometry) -> usize {
+    match geom {
+        WindowGeometry::LayerSlice {
+            start_layer,
+            num_layers,
+        } => {
+            let start = (*start_layer).min(layers.len());
+            let end = start.saturating_add(*num_layers).min(layers.len());
+            layers[start..end].iter().map(Vec::len).sum()
+        }
+        WindowGeometry::ComparatorSlice { len, .. } => *len,
+        WindowGeometry::WireSubset {
+            start_layer,
+            end_layer,
+            ..
+        } => {
+            let start = (*start_layer).min(layers.len());
+            let end = (*end_layer).min(layers.len());
+            if start >= end {
+                0
+            } else {
+                layers[start..end].iter().map(Vec::len).sum()
+            }
+        }
+    }
+}
+
 /// Builds prioritized LPT SAT-LNS window items for one basin network.
 ///
 /// - For even `N` with [`SelfDualPolicy::Auto`], schedules BOTH `self_dual=true` (fast)
 ///   and `self_dual=false` (asymmetric) sweeps so non-symmetric records are never missed.
 /// - For odd `N`, always forces `self_dual=false`.
+/// - When `max_window_k > 0`, skips asymmetric windows with `k > max_window_k` (and self-dual
+///   windows with `k > max_window_k + 8`, since self-dual symmetry halves orbit variables) so
+///   SAT workers do not burn wall time on chronically timing-out windows.
 pub fn build_marathon_windows(
     net: &Network,
     layer_spans: &[usize],
     policy: SelfDualPolicy,
     base_seed: u64,
+    max_window_k: usize,
 ) -> Vec<ScheduledWindow> {
     let is_even = (net.n & 1) == 0;
     let is_sd_net = net.is_self_dual();
@@ -442,14 +490,26 @@ pub fn build_marathon_windows(
         }
     };
 
+    let layers = net.layers();
     let mut out = Vec::new();
     let mut seq = 0u64;
     for &sd in &sd_modes {
+        let k_limit = if max_window_k == 0 {
+            usize::MAX
+        } else if sd {
+            max_window_k.saturating_add(8)
+        } else {
+            max_window_k
+        };
         for &span in layer_spans {
             if span == 0 || span > net.depth() {
                 continue;
             }
             for geom in generate_layer_windows(net, span) {
+                let k = estimate_window_k(&layers, &geom);
+                if k > k_limit {
+                    continue;
+                }
                 let mut priority = estimate_window_difficulty(net, &geom, 0);
                 // Prioritize fast self-dual sweeps slightly ahead of full asymmetric sweeps.
                 if sd {
@@ -551,6 +611,7 @@ impl SharedTargetControl {
         layer_spans: &[usize],
         policy: SelfDualPolicy,
         base_seed: u64,
+        max_window_k: usize,
     ) {
         let ep = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.active_target_idx
@@ -568,7 +629,7 @@ impl SharedTargetControl {
         self.queue.reset_with_seed(seed);
 
         let arc_net = Arc::new(seed.clone());
-        let wins = build_marathon_windows(seed, layer_spans, policy, base_seed ^ ep);
+        let wins = build_marathon_windows(seed, layer_spans, policy, base_seed ^ ep, max_window_k);
         let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
         wq.clear();
         for w in wins {
@@ -581,7 +642,14 @@ impl SharedTargetControl {
         }
     }
 
-    fn update_elite(&self, new_best: &Network, layer_spans: &[usize], policy: SelfDualPolicy, seed_mix: u64) {
+    fn update_elite(
+        &self,
+        new_best: &Network,
+        layer_spans: &[usize],
+        policy: SelfDualPolicy,
+        seed_mix: u64,
+        max_window_k: usize,
+    ) {
         let ep = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let idx = self.active_target_idx.load(Ordering::Acquire) as usize;
         self.best_size
@@ -592,7 +660,7 @@ impl SharedTargetControl {
         self.queue.reset_with_seed(new_best);
 
         let arc_net = Arc::new(new_best.clone());
-        let wins = build_marathon_windows(new_best, layer_spans, policy, seed_mix ^ ep);
+        let wins = build_marathon_windows(new_best, layer_spans, policy, seed_mix ^ ep, max_window_k);
         let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
         wq.clear();
         for w in wins {
@@ -620,6 +688,7 @@ impl SharedTargetControl {
         layer_spans: &[usize],
         policy: SelfDualPolicy,
         seed_counter: &AtomicU64,
+        max_window_k: usize,
     ) -> Option<WindowWorkItem> {
         // Fast path: pop next window from active queue.
         {
@@ -637,7 +706,7 @@ impl SharedTargetControl {
             .pop_freshest()
             .unwrap_or_else(|| self.elite_seed.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let mix = seed_counter.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-        let wins = build_marathon_windows(&basin_net, layer_spans, policy, mix);
+        let wins = build_marathon_windows(&basin_net, layer_spans, policy, mix, max_window_k);
         if wins.is_empty() {
             return None;
         }
@@ -809,10 +878,11 @@ pub fn run_split_ccd_marathon(
     let n_ccd0 = ccd0_cpus.len().max(1);
     let n_ccd1 = ccd1_cpus.len().max(1);
     let layer_spans = if cfg.layer_spans.is_empty() {
-        vec![3, 4]
+        vec![3]
     } else {
         cfg.layer_spans.clone()
     };
+    let max_window_k = cfg.max_window_k;
 
     let t_start = Instant::now();
     let deadline = t_start + Duration::from_secs(cfg.secs.max(1));
@@ -867,10 +937,11 @@ pub fn run_split_ccd_marathon(
         &layer_spans,
         cfg.self_dual,
         cfg.seed,
+        max_window_k,
     );
 
     println!(
-        "marathon(split-ccd) START: targets=[{}] secs={} ccd_src={} ccd0={:?} ccd1={:?} total_workers={} quota={:?} win_timeout_ms={} escape_slack={} self_dual={} out_dir={} telemetry_secs={:.1}",
+        "marathon(split-ccd) START: targets=[{}] secs={} ccd_src={} ccd0={:?} ccd1={:?} total_workers={} quota={:?} win_timeout_ms={} layer_spans={:?} max_window_k={} escape_slack={} self_dual={} out_dir={} telemetry_secs={:.1}",
         cfg.targets
             .iter()
             .map(|t| t.id.as_str())
@@ -883,6 +954,8 @@ pub fn run_split_ccd_marathon(
         n_ccd0 + n_ccd1,
         quota,
         cfg.win_timeout_ms,
+        layer_spans,
+        max_window_k,
         cfg.escape_slack,
         cfg.self_dual.as_str(),
         cfg.out_dir.display(),
@@ -943,6 +1016,14 @@ pub fn run_split_ccd_marathon(
             value: format!("{layer_spans:?}"),
         },
         ConfigRow {
+            key: "max_window_k".to_string(),
+            value: if max_window_k == 0 {
+                "unlimited".to_string()
+            } else {
+                max_window_k.to_string()
+            },
+        },
+        ConfigRow {
             key: "max_queue".to_string(),
             value: cfg.max_queue.to_string(),
         },
@@ -962,6 +1043,7 @@ pub fn run_split_ccd_marathon(
             states[active_idx].best.size() as i64 - states[active_idx].target.published_size as i64,
         ),
         unique_basins_fed: shared.queue.unique_fed() as i64,
+        basins_consumed: shared.queue.basins_consumed() as i64,
         ccd1_msteps_per_sec: 0.0,
         ccd0_unsat_per_min: 0.0,
         windows_attempted: 0,
@@ -1059,7 +1141,25 @@ pub fn run_split_ccd_marathon(
                 }
             });
 
-            let use_ruin = (burst_idx & 1) == 1;
+            // When the bounded basin queue is already >=75% full, lean heavier into deep
+            // early_layer_ruin_recreate bursts with +1 slack and rotated escape seeds so CCD1
+            // jumps into genuinely distant basins instead of churning shallow neighbors.
+            let queue_high = ev_shared.queue.len() * 4 >= ev_shared.queue.cap() * 3;
+            let use_ruin = if queue_high {
+                (burst_idx % 4) != 0
+            } else {
+                (burst_idx & 1) == 1
+            };
+            let eff_slack = if queue_high {
+                ev_escape_slack.saturating_add(1)
+            } else {
+                ev_escape_slack
+            };
+            let ruin_seed = if seeds.len() > 1 {
+                &seeds[(burst_idx as usize) % seeds.len()]
+            } else {
+                &elite
+            };
             let is_even = (elite.n & 1) == 0;
             let walk_self_dual = match (is_even, ev_self_dual) {
                 (false, _) | (true, SelfDualPolicy::Off) => false,
@@ -1090,22 +1190,23 @@ pub fn run_split_ccd_marathon(
             let (mode_label, res) = if use_ruin {
                 let early_layers = 2 + ((burst_idx as usize / 2) % 3); // rotate 2, 3, 4
                 let r = early_layer_ruin_recreate_with_control(
-                    &elite,
+                    ruin_seed,
                     early_layers,
-                    ev_escape_slack.max(2),
+                    eff_slack.max(2),
                     &ecfg,
                     Some(Arc::clone(&ev_shared.stop_flag)),
                     Some(sink),
                 );
-                // Keep any trimmed/valid escape networks for the next hunter burst.
+                // Keep any trimmed/valid escape networks for subsequent bursts.
                 for net in r.pool.iter().take(4) {
-                    if net.size() <= best_sz + ev_escape_slack
+                    if net.size() <= best_sz + eff_slack
                         && max_depth.is_none_or(|md| net.depth() <= md)
                     {
                         let mut esc = ev_shared.escape_seeds.lock().unwrap_or_else(|e| e.into_inner());
-                        if esc.len() < 16 {
-                            esc.push_back(net.clone());
+                        if esc.len() >= 16 {
+                            esc.pop_front();
                         }
+                        esc.push_back(net.clone());
                     }
                 }
                 ("ruin", r)
@@ -1113,10 +1214,20 @@ pub fn run_split_ccd_marathon(
                 let r = sorter_hunter_walk_with_control(
                     &seeds,
                     &ecfg,
-                    ev_escape_slack,
+                    eff_slack,
                     Some(Arc::clone(&ev_shared.stop_flag)),
                     Some(sink),
                 );
+                // Seed future ruin bursts with distinct valid pools from hunter walks too.
+                for net in r.pool.iter().rev().take(2) {
+                    if net.size() <= best_sz && max_depth.is_none_or(|md| net.depth() <= md) {
+                        let mut esc = ev_shared.escape_seeds.lock().unwrap_or_else(|e| e.into_inner());
+                        if esc.len() >= 16 {
+                            esc.pop_front();
+                        }
+                        esc.push_back(net.clone());
+                    }
+                }
                 let label = if walk_self_dual {
                     "hunter-sd"
                 } else {
@@ -1175,7 +1286,7 @@ pub fn run_split_ccd_marathon(
                 if remaining_ms < 250 {
                     break;
                 }
-                let Some(item) = w_shared.next_window(&w_spans, w_policy, &w_seed_ctr) else {
+                let Some(item) = w_shared.next_window(&w_spans, w_policy, &w_seed_ctr, max_window_k) else {
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 };
@@ -1227,7 +1338,9 @@ pub fn run_split_ccd_marathon(
     let mut last_ckpt = Instant::now();
     let mut last_rotate = Instant::now();
     let mut last_console = Instant::now();
-    let mut last_msteps_per_s = 0.0f64;
+    // Rolling 30-second burst window for smooth CCD1 Msteps/s (avoids hunter/ruin sawtooth).
+    let mut recent_bursts: VecDeque<(Instant, u64, f64)> = VecDeque::new();
+    let mut rolling_msteps_per_s = 0.0f64;
     let mut total_windows = 0u64;
     let mut total_unsat = 0u64;
     let mut total_timeouts = 0u64;
@@ -1331,6 +1444,7 @@ pub fn run_split_ccd_marathon(
                 &layer_spans,
                 cfg.self_dual,
                 cfg.seed ^ *records_found,
+                max_window_k,
             );
         }
         true
@@ -1388,9 +1502,20 @@ pub fn run_split_ccd_marathon(
                 states[e.target_idx].evolver_moves += e.steps;
             }
             total_evolver_moves += e.steps;
+            let now_inst = Instant::now();
+            recent_bursts.push_back((now_inst, e.steps, e.elapsed_secs));
+            while let Some(&(ts, _, _)) = recent_bursts.front() {
+                if now_inst.duration_since(ts) > Duration::from_secs(30) && recent_bursts.len() > 1 {
+                    recent_bursts.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let sum_steps: u64 = recent_bursts.iter().map(|x| x.1).sum();
+            let sum_secs: f64 = recent_bursts.iter().map(|x| x.2).sum();
+            rolling_msteps_per_s = (sum_steps as f64 / 1_000_000.0) / sum_secs.max(1e-6);
             let msteps = (e.steps as f64 / 1_000_000.0) / e.elapsed_secs.max(1e-6);
             let basin_rate = (e.basins_pushed as f64 * 60.0) / e.elapsed_secs.max(1e-6);
-            last_msteps_per_s = msteps;
             progress_dirty = true;
             telemetry.record_marathon_evolver(MarathonEvolverSample {
                 time: now_utc_rfc3339(),
@@ -1508,6 +1633,7 @@ pub fn run_split_ccd_marathon(
                 &layer_spans,
                 cfg.self_dual,
                 cfg.seed.wrapping_add(total_windows),
+                max_window_k,
             );
             telemetry.record_event(EventRow {
                 time: now_utc_rfc3339(),
@@ -1565,7 +1691,8 @@ pub fn run_split_ccd_marathon(
                 best_depth: Some(st.best.depth() as i64),
                 delta_size: Some(st.best.size() as i64 - st.target.published_size as i64),
                 unique_basins_fed: shared.queue.unique_fed() as i64,
-                ccd1_msteps_per_sec: last_msteps_per_s,
+                basins_consumed: shared.queue.basins_consumed() as i64,
+                ccd1_msteps_per_sec: rolling_msteps_per_s,
                 ccd0_unsat_per_min: unsat_per_min,
                 windows_attempted: total_windows as i64,
                 unsat_count: total_unsat as i64,
@@ -1582,19 +1709,24 @@ pub fn run_split_ccd_marathon(
             let elapsed = t_start.elapsed().as_secs_f64();
             let st = &states[active_idx];
             println!(
-                "[{:6.1}s] target={} best=L{}D{} (d={:+}) basins={} q={} ccd1={:.3}Mst/s ccd0_win={} unsat={} to={} neutral={} rec={}",
+                "[{:6.1}s] target={} best=L{}D{} (d={:+}) fed={} swept={} q={} ccd1={:.3}Mst/s sat_win={} unsat={} ({:.1}/m) to={} rec={}",
                 elapsed,
                 st.target.id,
                 st.best.size(),
                 st.best.depth(),
                 st.best.size() as isize - st.target.published_size as isize,
                 shared.queue.unique_fed(),
+                shared.queue.basins_consumed(),
                 shared.queue.len(),
-                last_msteps_per_s,
+                rolling_msteps_per_s,
                 total_windows,
                 total_unsat,
+                if elapsed > 0.1 {
+                    (total_unsat as f64 * 60.0) / elapsed
+                } else {
+                    0.0
+                },
                 total_timeouts,
-                total_neutral,
                 records_found
             );
             last_console = Instant::now();
@@ -1612,9 +1744,13 @@ pub fn run_split_ccd_marathon(
             states[e.target_idx].evolver_moves += e.steps;
         }
         total_evolver_moves += e.steps;
+        let now_inst = Instant::now();
+        recent_bursts.push_back((now_inst, e.steps, e.elapsed_secs));
+        let sum_steps: u64 = recent_bursts.iter().map(|x| x.1).sum();
+        let sum_secs: f64 = recent_bursts.iter().map(|x| x.2).sum();
+        rolling_msteps_per_s = (sum_steps as f64 / 1_000_000.0) / sum_secs.max(1e-6);
         let msteps = (e.steps as f64 / 1_000_000.0) / e.elapsed_secs.max(1e-6);
         let basin_rate = (e.basins_pushed as f64 * 60.0) / e.elapsed_secs.max(1e-6);
-        last_msteps_per_s = msteps;
         telemetry.record_marathon_evolver(MarathonEvolverSample {
             time: now_utc_rfc3339(),
             msteps_per_s: msteps,
@@ -1733,7 +1869,8 @@ pub fn run_split_ccd_marathon(
         best_depth: Some(st.best.depth() as i64),
         delta_size: Some(st.best.size() as i64 - st.target.published_size as i64),
         unique_basins_fed: shared.queue.unique_fed() as i64,
-        ccd1_msteps_per_sec: last_msteps_per_s,
+        basins_consumed: shared.queue.basins_consumed() as i64,
+        ccd1_msteps_per_sec: rolling_msteps_per_s,
         ccd0_unsat_per_min: unsat_per_min,
         windows_attempted: total_windows as i64,
         unsat_count: total_unsat as i64,
@@ -1751,15 +1888,17 @@ pub fn run_split_ccd_marathon(
             "COMPLETED".to_string()
         },
         detail: format!(
-            "elapsed={elapsed_s:.1}s windows={total_windows} unsat={total_unsat} timeouts={total_timeouts} basins={} evolver_moves={total_evolver_moves} records={records_found}",
-            shared.queue.unique_fed()
+            "elapsed={elapsed_s:.1}s windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/min) timeouts={total_timeouts} fed={} swept={} evolver_moves={total_evolver_moves} records={records_found}",
+            shared.queue.unique_fed(),
+            shared.queue.basins_consumed()
         ),
     });
     try_flush_telemetry(telemetry, true, Some(term_status));
 
     println!(
-        "marathon(split-ccd) DONE: elapsed={elapsed_s:.2}s windows={total_windows} unsat={total_unsat} timeouts={total_timeouts} improved={total_improved} neutral={total_neutral} basins_fed={} evolver_moves={total_evolver_moves} ({:.3}Mst/s) records={records_found} stopped_by_a2={stopped_by_a2}",
+        "marathon(split-ccd) DONE: elapsed={elapsed_s:.2}s windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/m) timeouts={total_timeouts} improved={total_improved} neutral={total_neutral} basins_fed={} basins_swept={} evolver_moves={total_evolver_moves} ({:.3}Mst/s) records={records_found} stopped_by_a2={stopped_by_a2}",
         shared.queue.unique_fed(),
+        shared.queue.basins_consumed(),
         if elapsed_s > 0.1 {
             (total_evolver_moves as f64 / 1_000_000.0) / elapsed_s
         } else {
@@ -1822,26 +1961,32 @@ mod tests {
             let _ = q.push_distinct(m);
         }
         assert!(q.len() <= 3, "queue must stay bounded at cap=3");
+        assert!(q.pop_freshest().is_some());
+        assert_eq!(q.basins_consumed(), 1);
     }
 
     #[test]
     fn test_build_marathon_windows_even_vs_odd_self_dual_policy() {
         let n6 = builtin_network(6).unwrap();
         assert!(n6.is_self_dual());
-        let w_auto_even = build_marathon_windows(&n6, &[3], SelfDualPolicy::Auto, 1);
+        let w_auto_even = build_marathon_windows(&n6, &[3], SelfDualPolicy::Auto, 1, 0);
         assert!(w_auto_even.iter().any(|w| w.self_dual));
         assert!(w_auto_even.iter().any(|w| !w.self_dual));
 
-        let w_off = build_marathon_windows(&n6, &[3], SelfDualPolicy::Off, 1);
+        let w_off = build_marathon_windows(&n6, &[3], SelfDualPolicy::Off, 1, 0);
         assert!(w_off.iter().all(|w| !w.self_dual));
 
         let n5 = builtin_network(5).unwrap();
-        let w_auto_odd = build_marathon_windows(&n5, &[3], SelfDualPolicy::Auto, 1);
+        let w_auto_odd = build_marathon_windows(&n5, &[3], SelfDualPolicy::Auto, 1, 0);
         assert!(!w_auto_odd.is_empty());
         assert!(
             w_auto_odd.iter().all(|w| !w.self_dual),
             "odd N must always force self_dual=false"
         );
+
+        // Verify max_window_k filters large windows cleanly.
+        let w_filtered = build_marathon_windows(&n6, &[3], SelfDualPolicy::Off, 1, 1);
+        assert!(w_filtered.is_empty());
     }
 
     #[test]

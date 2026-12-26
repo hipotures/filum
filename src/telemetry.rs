@@ -214,6 +214,7 @@ pub struct MarathonProgressPoint {
     pub best_depth: Option<i64>,
     pub delta_size: Option<i64>,
     pub unique_basins_fed: i64,
+    pub basins_consumed: i64,
     pub ccd1_msteps_per_sec: f64,
     pub ccd0_unsat_per_min: f64,
     pub windows_attempted: i64,
@@ -1204,7 +1205,8 @@ fn build_marathon_definition_v1(
         {{"id": "best_depth", "type": "integer", "label": "Best verified depth", "unit": "layers", "domain": "discrete", "min": 0, "max": null, "quantization": 1, "nullable": true}},
         {{"id": "delta_size", "type": "integer", "label": "Delta vs record", "unit": "CE", "domain": "discrete", "quantization": 1, "nullable": true}},
         {{"id": "unique_basins_fed", "type": "integer", "label": "Unique basins fed", "unit": "nets", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
-        {{"id": "ccd1_msteps_per_sec", "type": "number", "label": "CCD1 throughput", "unit": "Msteps/s", "domain": "continuous", "min": 0, "max": null, "precision": 2}},
+        {{"id": "basins_consumed", "type": "integer", "label": "Basins swept by SAT", "unit": "nets", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "ccd1_msteps_per_sec", "type": "number", "label": "CCD1 throughput (rolling)", "unit": "Msteps/s", "domain": "continuous", "min": 0, "max": null, "precision": 2}},
         {{"id": "ccd0_unsat_per_min", "type": "number", "label": "CCD0 UNSAT rate", "unit": "UNSAT/min", "domain": "continuous", "min": 0, "max": null, "precision": 1}},
         {{"id": "windows_attempted", "type": "integer", "label": "Windows done", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
         {{"id": "unsat_count", "type": "integer", "label": "UNSAT", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
@@ -1333,6 +1335,14 @@ fn build_marathon_definition_v1(
       "reduce": "last"
     }},
     {{
+      "id": "kpi_basins_consumed",
+      "title": "Basins swept by SAT",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "basins_consumed",
+      "reduce": "last"
+    }},
+    {{
       "id": "scoreboard_table",
       "title": "Target Scoreboard (SWAR + Scalar 2^N verified)",
       "kind": "table",
@@ -1399,13 +1409,13 @@ fn build_marathon_definition_v1(
     }},
     {{
       "id": "basins_chart",
-      "title": "Unique Basins Fed & NetworkSink Queue Depth",
+      "title": "Basins Fed vs Swept & Queue Depth",
       "kind": "chart",
       "datasets": ["progress"],
       "option": {{
         "xAxis": {{"type": "time", "name": "UTC"}},
         "yAxis": [
-          {{"type": "value", "name": "Unique basins fed (nets)", "min": 0, "minInterval": 1}},
+          {{"type": "value", "name": "Basins (nets)", "min": 0, "minInterval": 1}},
           {{"type": "value", "name": "Queue depth (nets)", "min": 0, "minInterval": 1, "position": "right"}}
         ],
         "series": [
@@ -1414,7 +1424,14 @@ fn build_marathon_definition_v1(
             "type": "line",
             "step": "end",
             "showSymbol": false,
-            "encode": {{"x": "time", "y": "unique_basins_fed", "tooltip": ["elapsed_s"]}}
+            "encode": {{"x": "time", "y": "unique_basins_fed", "tooltip": ["elapsed_s", "basins_consumed"]}}
+          }},
+          {{
+            "name": "Basins swept by SAT",
+            "type": "line",
+            "step": "end",
+            "showSymbol": false,
+            "encode": {{"x": "time", "y": "basins_consumed", "tooltip": ["elapsed_s", "windows_attempted"]}}
           }},
           {{
             "name": "Queue depth",
@@ -1458,16 +1475,16 @@ fn build_marathon_definition_v1(
         ],
         "series": [
           {{
-            "name": "Msteps/s",
-            "type": "line",
-            "showSymbol": true,
+            "name": "Burst Msteps/s",
+            "type": "scatter",
+            "symbolSize": 7,
             "encode": {{"x": "time", "y": "msteps_per_s", "tooltip": ["mode", "total_moves", "pool_size"]}}
           }},
           {{
             "name": "Basins/min",
-            "type": "line",
+            "type": "scatter",
             "yAxisIndex": 1,
-            "showSymbol": true,
+            "symbolSize": 6,
             "encode": {{"x": "time", "y": "basin_rate_per_min", "tooltip": ["unique_basins_fed", "mode"]}}
           }}
         ]
@@ -1501,9 +1518,9 @@ fn build_marathon_definition_v1(
           "widgets": ["kpi_ccd1_msteps_per_sec", "kpi_ccd0_unsat_per_min", "kpi_windows_done", "kpi_timeouts"]
         }},
         {{
-          "title": "Wall Clock",
-          "columns": 1,
-          "widgets": ["kpi_elapsed_s"]
+          "title": "Consumption & Wall Clock",
+          "columns": 2,
+          "widgets": ["kpi_basins_consumed", "kpi_elapsed_s"]
         }},
         {{
           "title": "Scoreboard",
@@ -1609,13 +1626,14 @@ fn build_measurement_json(
         let mut items = Vec::with_capacity(payload.marathon_progress.len());
         for p in &payload.marathon_progress {
             items.push(format!(
-                "{{\"time\":{},\"elapsed_s\":{},\"best_size\":{},\"best_depth\":{},\"delta_size\":{},\"unique_basins_fed\":{},\"ccd1_msteps_per_sec\":{},\"ccd0_unsat_per_min\":{},\"windows_attempted\":{},\"unsat_count\":{},\"sat_improved\":{},\"neutral_jumps\":{},\"timeouts\":{},\"queue_depth\":{}}}",
+                "{{\"time\":{},\"elapsed_s\":{},\"best_size\":{},\"best_depth\":{},\"delta_size\":{},\"unique_basins_fed\":{},\"basins_consumed\":{},\"ccd1_msteps_per_sec\":{},\"ccd0_unsat_per_min\":{},\"windows_attempted\":{},\"unsat_count\":{},\"sat_improved\":{},\"neutral_jumps\":{},\"timeouts\":{},\"queue_depth\":{}}}",
                 json_escape(&p.time),
                 fmt_f64_json_prec(p.elapsed_s, 1),
                 fmt_opt_i64(p.best_size),
                 fmt_opt_i64(p.best_depth),
                 fmt_opt_i64(p.delta_size),
                 p.unique_basins_fed,
+                p.basins_consumed,
                 fmt_f64_json_prec(p.ccd1_msteps_per_sec, 3),
                 fmt_f64_json_prec(p.ccd0_unsat_per_min, 2),
                 p.windows_attempted,
@@ -1862,6 +1880,7 @@ mod tests {
             best_depth: Some(11),
             delta_size: Some(0),
             unique_basins_fed: 7,
+            basins_consumed: 2,
             ccd1_msteps_per_sec: 0.08,
             ccd0_unsat_per_min: 12.0,
             windows_attempted: 3,

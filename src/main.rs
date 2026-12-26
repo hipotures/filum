@@ -57,8 +57,9 @@ fn usage_text() -> &'static str {
               [--sched flat16|ccd0-8t|ccd1-8t|dual16|split-ccd] [--stage1-ms MS] [--stage2-ms MS]
               [--secs S] [--out-dir DIR] [--win-timeout-ms MS] [--escape-slack K]
               [--self-dual auto|on|off] [--telemetry-secs F] [--checkpoint-secs S]
-              [--max-queue K] [--rotate-secs S] [--baselines-dir DIR] [--layer-spans 3,4]
-              [--ccd0-cpus LIST] [--ccd1-cpus LIST] [--ccd0-workers K] [--ccd1-workers K]
+              [--max-queue K] [--rotate-secs S] [--baselines-dir DIR] [--layer-spans 3]
+              [--max-window-k K] [--ccd0-cpus LIST] [--ccd1-cpus LIST]
+              [--ccd0-workers K] [--ccd1-workers K]
               [--visualis-spool DIR] [--experiment-id ID] [--session-dir DIR]
               [--no-lpt] [--no-escalate] [--out PATH]
   sortnet cegar --n <N> --depth <D> [--max-size S] [--prefix none|first|green]
@@ -748,11 +749,11 @@ fn cmd_lns(args: &[String]) {
             .or_else(|| parse_flag_value(args, "--stage1-ms"))
             .or_else(|| parse_flag_value(args, "--window-ms"))
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(15_000)
+            .unwrap_or(5_000)
             .max(250);
         let escape_slack = parse_flag_value(args, "--escape-slack")
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(2)
+            .unwrap_or(3)
             .max(1);
         let self_dual = parse_flag_value(args, "--self-dual")
             .map(|s| {
@@ -789,7 +790,10 @@ fn cmd_lns(args: &[String]) {
                     .collect()
             })
             .filter(|v: &Vec<usize>| !v.is_empty())
-            .unwrap_or_else(|| vec![3, 4]);
+            .unwrap_or_else(|| vec![3]);
+        let max_window_k = parse_flag_value(args, "--max-window-k")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         let ccd0_cpus: Vec<usize> = parse_flag_value(args, "--ccd0-cpus")
             .map(|s| parse_cpu_list(&s))
             .unwrap_or_default();
@@ -832,6 +836,7 @@ fn cmd_lns(args: &[String]) {
             checkpoint_secs,
             seed,
             layer_spans,
+            max_window_k,
             evolver_burst_secs,
             ccd0_workers,
             ccd1_workers,
