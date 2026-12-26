@@ -6,6 +6,7 @@ pub mod cegar_select;
 pub mod evolver;
 pub mod lns_sat;
 pub mod lrat_pool;
+pub mod marathon;
 pub mod network;
 pub mod sat_common;
 pub mod telemetry;

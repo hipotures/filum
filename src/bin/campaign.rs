@@ -1487,6 +1487,7 @@ fn cmd_wave3(args: &[String]) {
             evolver: std::mem::take(pe),
             config: cfg_rows,
             events: std::mem::take(pev),
+            ..Default::default()
         };
         if let Err(e) = pub_.publish_if_due(&payload, force) {
             eprintln!("[telemetry] publish warning: {e}");
@@ -2198,6 +2199,7 @@ fn cmd_stage3_full(args: &[String]) {
             evolver: std::mem::take(pe),
             config: None,
             events: std::mem::take(pev),
+            ..Default::default()
         };
         let _ = p.publish_if_due(&payload, force);
     };

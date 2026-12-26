@@ -197,6 +197,58 @@ pub struct EventRow {
     pub detail: String,
 }
 
+/// Definition schema template published as immutable `definitions/00000001.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DefinitionKind {
+    #[default]
+    Standard,
+    Marathon,
+}
+
+/// A single observation appended to `progress` in marathon mode.
+#[derive(Clone, Debug)]
+pub struct MarathonProgressPoint {
+    pub time: String,
+    pub elapsed_s: f64,
+    pub best_size: Option<i64>,
+    pub best_depth: Option<i64>,
+    pub delta_size: Option<i64>,
+    pub unique_basins_fed: i64,
+    pub ccd1_msteps_per_sec: f64,
+    pub ccd0_unsat_per_min: f64,
+    pub windows_attempted: i64,
+    pub unsat_count: i64,
+    pub sat_improved: i64,
+    pub neutral_jumps: i64,
+    pub timeouts: i64,
+    pub queue_depth: i64,
+}
+
+/// A single SAT-LNS window observation appended to `sat_windows` in marathon mode.
+#[derive(Clone, Debug)]
+pub struct MarathonWindowSample {
+    pub time: String,
+    pub target: String,
+    pub window_k: i64,
+    pub solve_ms: f64,
+    pub clauses: i64,
+    pub cegar_rounds: i64,
+    pub status: String,
+    pub self_dual: String,
+}
+
+/// A single CCD1 evolver burst sample appended to `evolver` in marathon mode.
+#[derive(Clone, Debug)]
+pub struct MarathonEvolverSample {
+    pub time: String,
+    pub msteps_per_s: f64,
+    pub basin_rate_per_min: f64,
+    pub total_moves: i64,
+    pub unique_basins_fed: i64,
+    pub pool_size: i64,
+    pub mode: String,
+}
+
 /// Payload bundle for one immutable Visualis measurement file.
 #[derive(Clone, Debug, Default)]
 pub struct MeasurementPayload {
@@ -205,6 +257,9 @@ pub struct MeasurementPayload {
     pub progress: Vec<ProgressPoint>,
     pub sat_windows: Vec<SatWindowSample>,
     pub evolver: Vec<EvolverSample>,
+    pub marathon_progress: Vec<MarathonProgressPoint>,
+    pub marathon_windows: Vec<MarathonWindowSample>,
+    pub marathon_evolver: Vec<MarathonEvolverSample>,
     pub config: Option<Vec<ConfigRow>>,
     pub events: Vec<EventRow>,
 }
@@ -237,6 +292,7 @@ pub struct VisualisPublisher {
     spool_root: Option<PathBuf>,
     experiment_id: String,
     exp_dir: Option<PathBuf>,
+    def_kind: DefinitionKind,
     def_published: bool,
     cadence: Duration,
     last_publish: Option<Instant>,
@@ -249,6 +305,20 @@ pub struct VisualisPublisher {
 impl VisualisPublisher {
     /// Creates a publisher without touching the filesystem until [`Self::init`] is called.
     pub fn new(config: VisualisConfig, a2: Option<&A2Runtime>) -> Result<Self, String> {
+        Self::new_with_kind(config, a2, DefinitionKind::Standard)
+    }
+
+    /// Creates a publisher configured for continuous `split-ccd` marathon telemetry.
+    pub fn new_marathon(config: VisualisConfig, a2: Option<&A2Runtime>) -> Result<Self, String> {
+        Self::new_with_kind(config, a2, DefinitionKind::Marathon)
+    }
+
+    /// Creates a publisher with an explicit immutable v1 definition template.
+    pub fn new_with_kind(
+        config: VisualisConfig,
+        a2: Option<&A2Runtime>,
+        def_kind: DefinitionKind,
+    ) -> Result<Self, String> {
         validate_id(&config.experiment_id)?;
         let spool_root = config
             .spool_root
@@ -259,6 +329,7 @@ impl VisualisPublisher {
             spool_root,
             experiment_id: config.experiment_id,
             exp_dir,
+            def_kind,
             def_published: false,
             cadence: Duration::from_secs_f64(config.cadence_secs.max(1.0)),
             last_publish: None,
@@ -275,6 +346,7 @@ impl VisualisPublisher {
             spool_root: None,
             experiment_id: experiment_id.into(),
             exp_dir: None,
+            def_kind: DefinitionKind::Standard,
             def_published: false,
             cadence: Duration::from_secs_f64(DEFAULT_PUBLISH_CADENCE_SECS),
             last_publish: None,
@@ -344,7 +416,14 @@ impl VisualisPublisher {
         fs::create_dir_all(&pend_dir)
             .map_err(|e| format!("failed to create {}: {e}", pend_dir.display()))?;
 
-        let def_json = build_definition_v1(&self.experiment_id, title, description, session)?;
+        let def_json = match self.def_kind {
+            DefinitionKind::Standard => {
+                build_definition_v1(&self.experiment_id, title, description, session)?
+            }
+            DefinitionKind::Marathon => {
+                build_marathon_definition_v1(&self.experiment_id, title, description, session)?
+            }
+        };
         if def_json.len() > MAX_VISUALIS_DOC_BYTES {
             return Err(format!("definition exceeds 1 MiB limit ({} bytes)", def_json.len()));
         }
@@ -380,7 +459,13 @@ impl VisualisPublisher {
 
         let meas_id = generate_uuid_v4();
         let observed_at = now_utc_rfc3339();
-        let json = build_measurement_json(&self.experiment_id, &meas_id, &observed_at, payload);
+        let json = build_measurement_json(
+            &self.experiment_id,
+            &meas_id,
+            &observed_at,
+            self.def_kind,
+            payload,
+        );
         if json.len() > MAX_VISUALIS_DOC_BYTES {
             return Err(format!("measurement exceeds 1 MiB limit ({} bytes)", json.len()));
         }
@@ -465,6 +550,41 @@ impl VisualisPublisher {
         }
     }
 
+    /// Buffers a marathon progress observation point between cadence ticks.
+    pub fn record_marathon_progress(&mut self, point: MarathonProgressPoint) {
+        if !self.is_enabled() {
+            return;
+        }
+        if self.buffer.marathon_progress.len() < 256 {
+            self.buffer.marathon_progress.push(point);
+        }
+    }
+
+    /// Buffers a marathon SAT-LNS window sample between cadence ticks.
+    ///
+    /// Floors `solve_ms` at `0.1` ms to match the positive log-Y axis declared in the definition.
+    pub fn record_marathon_window(&mut self, mut sample: MarathonWindowSample) {
+        if !self.is_enabled() {
+            return;
+        }
+        if !sample.solve_ms.is_finite() || sample.solve_ms < 0.1 {
+            sample.solve_ms = 0.1;
+        }
+        if self.buffer.marathon_windows.len() < 512 {
+            self.buffer.marathon_windows.push(sample);
+        }
+    }
+
+    /// Buffers a marathon CCD1 evolver burst sample between cadence ticks.
+    pub fn record_marathon_evolver(&mut self, sample: MarathonEvolverSample) {
+        if !self.is_enabled() {
+            return;
+        }
+        if self.buffer.marathon_evolver.len() < 256 {
+            self.buffer.marathon_evolver.push(sample);
+        }
+    }
+
     /// Returns `true` if any buffered rows or snapshots are waiting to be flushed.
     pub fn has_buffered_data(&self) -> bool {
         self.buffer.scoreboard.is_some()
@@ -472,6 +592,9 @@ impl VisualisPublisher {
             || !self.buffer.progress.is_empty()
             || !self.buffer.sat_windows.is_empty()
             || !self.buffer.evolver.is_empty()
+            || !self.buffer.marathon_progress.is_empty()
+            || !self.buffer.marathon_windows.is_empty()
+            || !self.buffer.marathon_evolver.is_empty()
             || !self.buffer.events.is_empty()
     }
 
@@ -486,7 +609,10 @@ impl VisualisPublisher {
         }
         let near_cap = self.buffer.sat_windows.len() >= 480
             || self.buffer.evolver.len() >= 240
-            || self.buffer.progress.len() >= 240;
+            || self.buffer.progress.len() >= 240
+            || self.buffer.marathon_windows.len() >= 480
+            || self.buffer.marathon_evolver.len() >= 240
+            || self.buffer.marathon_progress.len() >= 240;
         if !force && !near_cap && !self.should_publish() {
             return Ok(None);
         }
@@ -710,13 +836,16 @@ fn fmt_f64_json(v: f64) -> String {
     }
 }
 
-fn build_definition_v1(
-    experiment_id: &str,
-    title: &str,
-    description: &str,
-    session: Option<&SessionMeta>,
-) -> Result<String, String> {
-    let session_json = if let Some(s) = session {
+fn fmt_f64_json_prec(v: f64, prec: usize) -> String {
+    if v.is_finite() {
+        format!("{v:.prec$}")
+    } else {
+        "null".to_string()
+    }
+}
+
+fn format_session_json(session: Option<&SessionMeta>) -> Result<String, String> {
+    if let Some(s) = session {
         validate_id(&s.id)?;
         validate_id(&s.group_id)?;
         let planned = if let Some(pt) = s.planned_trials {
@@ -724,17 +853,26 @@ fn build_definition_v1(
         } else {
             String::new()
         };
-        format!(
+        Ok(format!(
             "  \"session\": {{\"id\": {}, \"title\": {}, \"group_id\": {}, \"group_title\": {}{}}},\n",
             json_escape(&s.id),
             json_escape(&s.title),
             json_escape(&s.group_id),
             json_escape(&s.group_title),
             planned
-        )
+        ))
     } else {
-        String::new()
-    };
+        Ok(String::new())
+    }
+}
+
+fn build_definition_v1(
+    experiment_id: &str,
+    title: &str,
+    description: &str,
+    session: Option<&SessionMeta>,
+) -> Result<String, String> {
+    let session_json = format_session_json(session)?;
 
     Ok(format!(
         r#"{{
@@ -1020,10 +1158,405 @@ fn build_definition_v1(
     ))
 }
 
+fn build_marathon_definition_v1(
+    experiment_id: &str,
+    title: &str,
+    description: &str,
+    session: Option<&SessionMeta>,
+) -> Result<String, String> {
+    let session_json = format_session_json(session)?;
+
+    Ok(format!(
+        r#"{{
+  "protocol_version": 1,
+  "experiment_id": {exp_id},
+  "version": 1,
+  "title": {title},
+  "description": {desc},
+{session_json}  "datasets": [
+    {{
+      "id": "scoreboard",
+      "mode": "snapshot",
+      "dimensions": [
+        {{"id": "target", "type": "string", "label": "Target", "domain": "categorical"}},
+        {{"id": "published_size", "type": "integer", "label": "Published size", "unit": "CE", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "published_depth", "type": "integer", "label": "Published depth", "unit": "layers", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "best_size", "type": "integer", "label": "Best verified size", "unit": "CE", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "best_depth", "type": "integer", "label": "Best verified depth", "unit": "layers", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "delta_size", "type": "integer", "label": "Delta size vs record", "unit": "CE", "domain": "discrete", "quantization": 1}},
+        {{"id": "delta_depth", "type": "integer", "label": "Delta depth vs record", "unit": "layers", "domain": "discrete", "quantization": 1}},
+        {{"id": "verify_status", "type": "string", "label": "2^N verify", "domain": "categorical"}},
+        {{"id": "windows_attempted", "type": "integer", "label": "Windows", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "unsat_count", "type": "integer", "label": "UNSAT", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "sat_improved", "type": "integer", "label": "Improved", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "neutral_jumps", "type": "integer", "label": "Neutral jumps", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "timeouts", "type": "integer", "label": "Timeouts", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "evolver_moves", "type": "integer", "label": "Evolver moves", "domain": "discrete", "min": 0, "max": null, "quantization": 1}}
+      ]
+    }},
+    {{
+      "id": "progress",
+      "mode": "append",
+      "dimensions": [
+        {{"id": "time", "type": "time", "label": "UTC time", "domain": "temporal"}},
+        {{"id": "elapsed_s", "type": "number", "label": "Elapsed wall", "unit": "s", "domain": "continuous", "min": 0, "max": null, "precision": 1}},
+        {{"id": "best_size", "type": "integer", "label": "Best verified size", "unit": "CE", "domain": "discrete", "min": 0, "max": null, "quantization": 1, "nullable": true}},
+        {{"id": "best_depth", "type": "integer", "label": "Best verified depth", "unit": "layers", "domain": "discrete", "min": 0, "max": null, "quantization": 1, "nullable": true}},
+        {{"id": "delta_size", "type": "integer", "label": "Delta vs record", "unit": "CE", "domain": "discrete", "quantization": 1, "nullable": true}},
+        {{"id": "unique_basins_fed", "type": "integer", "label": "Unique basins fed", "unit": "nets", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "ccd1_msteps_per_sec", "type": "number", "label": "CCD1 throughput", "unit": "Msteps/s", "domain": "continuous", "min": 0, "max": null, "precision": 2}},
+        {{"id": "ccd0_unsat_per_min", "type": "number", "label": "CCD0 UNSAT rate", "unit": "UNSAT/min", "domain": "continuous", "min": 0, "max": null, "precision": 1}},
+        {{"id": "windows_attempted", "type": "integer", "label": "Windows done", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "unsat_count", "type": "integer", "label": "UNSAT", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "sat_improved", "type": "integer", "label": "SAT improved", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "neutral_jumps", "type": "integer", "label": "Neutral jumps", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "timeouts", "type": "integer", "label": "Timeouts", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "queue_depth", "type": "integer", "label": "NetworkSink queue depth", "unit": "nets", "domain": "discrete", "min": 0, "max": null, "quantization": 1}}
+      ]
+    }},
+    {{
+      "id": "sat_windows",
+      "mode": "append",
+      "dimensions": [
+        {{"id": "time", "type": "time", "label": "UTC time", "domain": "temporal"}},
+        {{"id": "target", "type": "string", "label": "Target", "domain": "categorical"}},
+        {{"id": "window_k", "type": "integer", "label": "Window size", "unit": "CE", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "solve_ms", "type": "number", "label": "Solve time (>= 0.1 ms)", "unit": "ms", "domain": "continuous", "min": 0.1, "max": null, "precision": 1}},
+        {{"id": "clauses", "type": "integer", "label": "Clauses", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "cegar_rounds", "type": "integer", "label": "CEGAR rounds", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "status", "type": "string", "label": "Status", "domain": "categorical"}},
+        {{"id": "self_dual", "type": "string", "label": "Symmetry mode", "domain": "categorical"}}
+      ]
+    }},
+    {{
+      "id": "evolver",
+      "mode": "append",
+      "dimensions": [
+        {{"id": "time", "type": "time", "label": "UTC time", "domain": "temporal"}},
+        {{"id": "msteps_per_s", "type": "number", "label": "CCD1 rate", "unit": "Msteps/s", "domain": "continuous", "min": 0, "max": null, "precision": 2}},
+        {{"id": "basin_rate_per_min", "type": "number", "label": "Distinct basin rate", "unit": "nets/min", "domain": "continuous", "min": 0, "max": null, "precision": 1}},
+        {{"id": "total_moves", "type": "integer", "label": "Total moves", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "unique_basins_fed", "type": "integer", "label": "Unique basins fed", "unit": "nets", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "pool_size", "type": "integer", "label": "Burst pool size", "unit": "nets", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "mode", "type": "string", "label": "Evolver mode", "domain": "categorical"}}
+      ]
+    }},
+    {{
+      "id": "config",
+      "mode": "snapshot",
+      "dimensions": [
+        {{"id": "key", "type": "string", "label": "Parameter", "domain": "categorical"}},
+        {{"id": "value", "type": "string", "label": "Value", "domain": "categorical"}}
+      ]
+    }},
+    {{
+      "id": "events",
+      "mode": "append",
+      "dimensions": [
+        {{"id": "time", "type": "time", "label": "UTC time", "domain": "temporal"}},
+        {{"id": "event", "type": "string", "label": "Event", "domain": "categorical"}},
+        {{"id": "detail", "type": "string", "label": "Detail", "domain": "categorical"}}
+      ]
+    }}
+  ],
+  "widgets": [
+    {{
+      "id": "kpi_best_size",
+      "title": "Best verified size (CE)",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "best_size",
+      "reduce": "min"
+    }},
+    {{
+      "id": "kpi_best_depth",
+      "title": "Best verified depth",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "best_depth",
+      "reduce": "last"
+    }},
+    {{
+      "id": "kpi_best_delta",
+      "title": "Best delta vs record (CE)",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "delta_size",
+      "reduce": "min"
+    }},
+    {{
+      "id": "kpi_unique_basins_fed",
+      "title": "Unique basins fed",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "unique_basins_fed",
+      "reduce": "last"
+    }},
+    {{
+      "id": "kpi_ccd1_msteps_per_sec",
+      "title": "CCD1 Msteps/s",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "ccd1_msteps_per_sec",
+      "reduce": "last"
+    }},
+    {{
+      "id": "kpi_ccd0_unsat_per_min",
+      "title": "CCD0 UNSAT/min",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "ccd0_unsat_per_min",
+      "reduce": "last"
+    }},
+    {{
+      "id": "kpi_windows_done",
+      "title": "Windows done",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "windows_attempted",
+      "reduce": "last"
+    }},
+    {{
+      "id": "kpi_timeouts",
+      "title": "Timeouts",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "timeouts",
+      "reduce": "last"
+    }},
+    {{
+      "id": "kpi_elapsed_s",
+      "title": "Elapsed wall (s)",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "elapsed_s",
+      "reduce": "last"
+    }},
+    {{
+      "id": "scoreboard_table",
+      "title": "Target Scoreboard (SWAR + Scalar 2^N verified)",
+      "kind": "table",
+      "datasets": ["scoreboard"]
+    }},
+    {{
+      "id": "progress_chart",
+      "title": "Delta vs Published Record & Cumulative Windows",
+      "kind": "chart",
+      "datasets": ["progress"],
+      "option": {{
+        "xAxis": {{"type": "time", "name": "UTC"}},
+        "yAxis": [
+          {{"type": "value", "name": "Delta size (CE)", "scale": true, "minInterval": 1}},
+          {{"type": "value", "name": "Windows done", "min": 0, "minInterval": 1, "position": "right"}}
+        ],
+        "series": [
+          {{
+            "name": "Delta vs record",
+            "type": "line",
+            "step": "end",
+            "showSymbol": true,
+            "encode": {{"x": "time", "y": "delta_size", "tooltip": ["elapsed_s", "best_size", "best_depth", "windows_attempted"]}},
+            "markLine": {{"data": [{{"yAxis": 0, "name": "Record"}}]}}
+          }},
+          {{
+            "name": "Windows done",
+            "type": "line",
+            "step": "end",
+            "yAxisIndex": 1,
+            "showSymbol": false,
+            "encode": {{"x": "time", "y": "windows_attempted", "tooltip": ["unsat_count", "neutral_jumps", "timeouts"]}}
+          }}
+        ]
+      }}
+    }},
+    {{
+      "id": "throughput_chart",
+      "title": "CCD1 Evolver Rate & CCD0 UNSAT Rate",
+      "kind": "chart",
+      "datasets": ["progress"],
+      "option": {{
+        "xAxis": {{"type": "time", "name": "UTC"}},
+        "yAxis": [
+          {{"type": "value", "name": "CCD1 (Msteps/s)", "min": 0}},
+          {{"type": "value", "name": "CCD0 (UNSAT/min)", "min": 0, "position": "right"}}
+        ],
+        "series": [
+          {{
+            "name": "CCD1 Msteps/s",
+            "type": "line",
+            "showSymbol": false,
+            "encode": {{"x": "time", "y": "ccd1_msteps_per_sec", "tooltip": ["elapsed_s", "unique_basins_fed"]}}
+          }},
+          {{
+            "name": "CCD0 UNSAT/min",
+            "type": "line",
+            "yAxisIndex": 1,
+            "showSymbol": false,
+            "encode": {{"x": "time", "y": "ccd0_unsat_per_min", "tooltip": ["unsat_count", "timeouts"]}}
+          }}
+        ]
+      }}
+    }},
+    {{
+      "id": "basins_chart",
+      "title": "Unique Basins Fed & NetworkSink Queue Depth",
+      "kind": "chart",
+      "datasets": ["progress"],
+      "option": {{
+        "xAxis": {{"type": "time", "name": "UTC"}},
+        "yAxis": [
+          {{"type": "value", "name": "Unique basins fed (nets)", "min": 0, "minInterval": 1}},
+          {{"type": "value", "name": "Queue depth (nets)", "min": 0, "minInterval": 1, "position": "right"}}
+        ],
+        "series": [
+          {{
+            "name": "Unique basins fed",
+            "type": "line",
+            "step": "end",
+            "showSymbol": false,
+            "encode": {{"x": "time", "y": "unique_basins_fed", "tooltip": ["elapsed_s"]}}
+          }},
+          {{
+            "name": "Queue depth",
+            "type": "line",
+            "step": "end",
+            "yAxisIndex": 1,
+            "showSymbol": false,
+            "encode": {{"x": "time", "y": "queue_depth", "tooltip": ["windows_attempted"]}}
+          }}
+        ]
+      }}
+    }},
+    {{
+      "id": "sat_latency_chart",
+      "title": "CCD0 SAT-LNS Solve Time (log) vs Window Size",
+      "kind": "chart",
+      "datasets": ["sat_windows"],
+      "option": {{
+        "xAxis": {{"type": "value", "name": "Window k (CE)", "min": 0, "minInterval": 1}},
+        "yAxis": {{"type": "log", "name": "Solve time (ms, >= 0.1)"}},
+        "series": [
+          {{
+            "name": "Window",
+            "type": "scatter",
+            "symbolSize": 7,
+            "encode": {{"x": "window_k", "y": "solve_ms", "tooltip": ["target", "status", "self_dual", "clauses", "cegar_rounds"]}}
+          }}
+        ]
+      }}
+    }},
+    {{
+      "id": "evolver_chart",
+      "title": "CCD1 Burst Rate & Distinct Basin Rate",
+      "kind": "chart",
+      "datasets": ["evolver"],
+      "option": {{
+        "xAxis": {{"type": "time", "name": "UTC"}},
+        "yAxis": [
+          {{"type": "value", "name": "CCD1 (Msteps/s)", "min": 0}},
+          {{"type": "value", "name": "Basins/min (nets/min)", "min": 0, "position": "right"}}
+        ],
+        "series": [
+          {{
+            "name": "Msteps/s",
+            "type": "line",
+            "showSymbol": true,
+            "encode": {{"x": "time", "y": "msteps_per_s", "tooltip": ["mode", "total_moves", "pool_size"]}}
+          }},
+          {{
+            "name": "Basins/min",
+            "type": "line",
+            "yAxisIndex": 1,
+            "showSymbol": true,
+            "encode": {{"x": "time", "y": "basin_rate_per_min", "tooltip": ["unique_basins_fed", "mode"]}}
+          }}
+        ]
+      }}
+    }},
+    {{
+      "id": "config_table",
+      "title": "Run Metadata & Config",
+      "kind": "table",
+      "datasets": ["config"]
+    }},
+    {{
+      "id": "events_table",
+      "title": "Milestones, Neutral Jumps & Record Hits",
+      "kind": "table",
+      "datasets": ["events"]
+    }}
+  ],
+  "layout": [
+    {{
+      "title": "Overview",
+      "panels": [
+        {{
+          "title": "Objective & Basins",
+          "columns": 4,
+          "widgets": ["kpi_best_size", "kpi_best_depth", "kpi_best_delta", "kpi_unique_basins_fed"]
+        }},
+        {{
+          "title": "CCD Throughput & Budget",
+          "columns": 4,
+          "widgets": ["kpi_ccd1_msteps_per_sec", "kpi_ccd0_unsat_per_min", "kpi_windows_done", "kpi_timeouts"]
+        }},
+        {{
+          "title": "Wall Clock",
+          "columns": 1,
+          "widgets": ["kpi_elapsed_s"]
+        }},
+        {{
+          "title": "Scoreboard",
+          "columns": 1,
+          "widgets": ["scoreboard_table"]
+        }},
+        {{
+          "title": "Objective Progress",
+          "columns": 1,
+          "widgets": ["progress_chart"]
+        }}
+      ]
+    }},
+    {{
+      "title": "Chiplet Diagnostics",
+      "panels": [
+        {{
+          "title": "Throughput & NetworkSink Queue",
+          "columns": 2,
+          "widgets": ["throughput_chart", "basins_chart"]
+        }},
+        {{
+          "title": "SAT-LNS Window Latency & CCD1 Bursts",
+          "columns": 2,
+          "widgets": ["sat_latency_chart", "evolver_chart"]
+        }},
+        {{
+          "title": "Run Config",
+          "columns": 1,
+          "widgets": ["config_table"]
+        }},
+        {{
+          "title": "Events",
+          "columns": 1,
+          "widgets": ["events_table"]
+        }}
+      ]
+    }}
+  ]
+}}
+"#,
+        exp_id = json_escape(experiment_id),
+        title = json_escape(title),
+        desc = json_escape(description),
+        session_json = session_json,
+    ))
+}
+
 fn build_measurement_json(
     experiment_id: &str,
     measurement_id: &str,
     observed_at: &str,
+    def_kind: DefinitionKind,
     payload: &MeasurementPayload,
 ) -> String {
     let mut ds_parts = Vec::new();
@@ -1052,7 +1585,7 @@ fn build_measurement_json(
         ds_parts.push(format!("\"scoreboard\":[{}]", items.join(",")));
     }
 
-    if !payload.progress.is_empty() {
+    if def_kind == DefinitionKind::Standard && !payload.progress.is_empty() {
         let mut items = Vec::with_capacity(payload.progress.len());
         for p in &payload.progress {
             items.push(format!(
@@ -1072,7 +1605,31 @@ fn build_measurement_json(
         ds_parts.push(format!("\"progress\":[{}]", items.join(",")));
     }
 
-    if !payload.sat_windows.is_empty() {
+    if def_kind == DefinitionKind::Marathon && !payload.marathon_progress.is_empty() {
+        let mut items = Vec::with_capacity(payload.marathon_progress.len());
+        for p in &payload.marathon_progress {
+            items.push(format!(
+                "{{\"time\":{},\"elapsed_s\":{},\"best_size\":{},\"best_depth\":{},\"delta_size\":{},\"unique_basins_fed\":{},\"ccd1_msteps_per_sec\":{},\"ccd0_unsat_per_min\":{},\"windows_attempted\":{},\"unsat_count\":{},\"sat_improved\":{},\"neutral_jumps\":{},\"timeouts\":{},\"queue_depth\":{}}}",
+                json_escape(&p.time),
+                fmt_f64_json_prec(p.elapsed_s, 1),
+                fmt_opt_i64(p.best_size),
+                fmt_opt_i64(p.best_depth),
+                fmt_opt_i64(p.delta_size),
+                p.unique_basins_fed,
+                fmt_f64_json_prec(p.ccd1_msteps_per_sec, 3),
+                fmt_f64_json_prec(p.ccd0_unsat_per_min, 2),
+                p.windows_attempted,
+                p.unsat_count,
+                p.sat_improved,
+                p.neutral_jumps,
+                p.timeouts,
+                p.queue_depth
+            ));
+        }
+        ds_parts.push(format!("\"progress\":[{}]", items.join(",")));
+    }
+
+    if def_kind == DefinitionKind::Standard && !payload.sat_windows.is_empty() {
         let mut items = Vec::with_capacity(payload.sat_windows.len());
         for w in &payload.sat_windows {
             items.push(format!(
@@ -1089,7 +1646,25 @@ fn build_measurement_json(
         ds_parts.push(format!("\"sat_windows\":[{}]", items.join(",")));
     }
 
-    if !payload.evolver.is_empty() {
+    if def_kind == DefinitionKind::Marathon && !payload.marathon_windows.is_empty() {
+        let mut items = Vec::with_capacity(payload.marathon_windows.len());
+        for w in &payload.marathon_windows {
+            items.push(format!(
+                "{{\"time\":{},\"target\":{},\"window_k\":{},\"solve_ms\":{},\"clauses\":{},\"cegar_rounds\":{},\"status\":{},\"self_dual\":{}}}",
+                json_escape(&w.time),
+                json_escape(&w.target),
+                w.window_k,
+                fmt_f64_json(if w.solve_ms.is_finite() { w.solve_ms.max(0.1) } else { 0.1 }),
+                w.clauses,
+                w.cegar_rounds,
+                json_escape(&w.status),
+                json_escape(&w.self_dual)
+            ));
+        }
+        ds_parts.push(format!("\"sat_windows\":[{}]", items.join(",")));
+    }
+
+    if def_kind == DefinitionKind::Standard && !payload.evolver.is_empty() {
         let mut items = Vec::with_capacity(payload.evolver.len());
         for e in &payload.evolver {
             items.push(format!(
@@ -1099,6 +1674,23 @@ fn build_measurement_json(
                 e.total_moves,
                 e.neutral_jumps,
                 e.pool_size
+            ));
+        }
+        ds_parts.push(format!("\"evolver\":[{}]", items.join(",")));
+    }
+
+    if def_kind == DefinitionKind::Marathon && !payload.marathon_evolver.is_empty() {
+        let mut items = Vec::with_capacity(payload.marathon_evolver.len());
+        for e in &payload.marathon_evolver {
+            items.push(format!(
+                "{{\"time\":{},\"msteps_per_s\":{},\"basin_rate_per_min\":{},\"total_moves\":{},\"unique_basins_fed\":{},\"pool_size\":{},\"mode\":{}}}",
+                json_escape(&e.time),
+                fmt_f64_json_prec(e.msteps_per_s, 3),
+                fmt_f64_json_prec(e.basin_rate_per_min, 2),
+                e.total_moves,
+                e.unique_basins_fed,
+                e.pool_size,
+                json_escape(&e.mode)
             ));
         }
         ds_parts.push(format!("\"evolver\":[{}]", items.join(",")));
@@ -1241,6 +1833,72 @@ mod tests {
         assert!(content.contains("\"solve_ms\":0.100"));
         assert!(content.contains("\"status\":\"completed\""));
         assert!(content.contains("\"evolver\":["));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_marathon_buffered_publish() {
+        let dir = std::env::temp_dir().join(format!("sortnet_mar_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut pub_v = VisualisPublisher::new_marathon(
+            VisualisConfig {
+                spool_root: Some(dir.clone()),
+                experiment_id: "sortnet-mar-test".to_string(),
+                title: "mar test".to_string(),
+                description: "test".to_string(),
+                session: None,
+                cadence_secs: 3.0,
+            },
+            None,
+        )
+        .unwrap();
+        pub_v.init("mar test", "test", None, None).unwrap();
+        let now = now_utc_rfc3339();
+        pub_v.record_marathon_progress(MarathonProgressPoint {
+            time: now.clone(),
+            elapsed_s: 5.2,
+            best_size: Some(93),
+            best_depth: Some(11),
+            delta_size: Some(0),
+            unique_basins_fed: 7,
+            ccd1_msteps_per_sec: 0.08,
+            ccd0_unsat_per_min: 12.0,
+            windows_attempted: 3,
+            unsat_count: 1,
+            sat_improved: 0,
+            neutral_jumps: 0,
+            timeouts: 2,
+            queue_depth: 5,
+        });
+        pub_v.record_marathon_window(MarathonWindowSample {
+            time: now.clone(),
+            target: "N20L93D11".to_string(),
+            window_k: 18,
+            solve_ms: 0.0,
+            clauses: 90000,
+            cegar_rounds: 3,
+            status: "UNSAT".to_string(),
+            self_dual: "self-dual".to_string(),
+        });
+        pub_v.record_marathon_evolver(MarathonEvolverSample {
+            time: now,
+            msteps_per_s: 0.085,
+            basin_rate_per_min: 30.0,
+            total_moves: 400_000,
+            unique_basins_fed: 7,
+            pool_size: 4,
+            mode: "hunter".to_string(),
+        });
+        let p = pub_v
+            .flush_buffered_terminal(MeasurementStatus::Completed)
+            .unwrap()
+            .expect("terminal flush should write file");
+        let content = fs::read_to_string(&p).unwrap();
+        assert!(content.contains("\"unique_basins_fed\":7"));
+        assert!(content.contains("\"self_dual\":\"self-dual\""));
+        assert!(content.contains("\"msteps_per_s\":0.085"));
+        assert!(content.contains("\"solve_ms\":0.100"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

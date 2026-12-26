@@ -9,7 +9,7 @@
 //! - `calibrate [--certify-dir DIR]`
 //! - `visualis-smoke --spool <DIR>`
 
-use sortnet::baselines::{load_baselines_dir, load_network_file};
+use sortnet::baselines::{find_baseline, load_baselines_dir, load_network_file};
 use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
 use sortnet::evolver::{
     EvolverConfig, NetworkSink, run_evolver, sorter_hunter_walk, sorter_hunter_walk_with_control,
@@ -18,6 +18,9 @@ use sortnet::lns_sat::{
     LnsBatchConfig, LnsConfig, LnsMode, LnsStatus, LnsWorkItem, WindowEncoding,
     estimate_window_difficulty, generate_comparator_windows, generate_layer_windows,
     generate_wire_subset_windows, run_lns_batch, sweep_windows,
+};
+use sortnet::marathon::{
+    MarathonConfig, MarathonTarget, SelfDualPolicy, run_split_ccd_marathon,
 };
 use sortnet::network::Network;
 use sortnet::topology::{CpuTopology, SchedMode, ScopedAffinity};
@@ -39,19 +42,23 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-fn usage() -> ! {
-    eprintln!(
-        "Usage:
+fn usage_text() -> &'static str {
+    "Usage:
   sortnet verify <network-file> [--scalar] [--threads T]
   sortnet audit-baselines [--dir baselines] [--scalar] [--threads T]
   sortnet evolve --n <N> --size <S> [--max-depth D] [--seed-file PATH] [--mode sa|hunter]
                  [--threads T] [--secs SEC] [--rng-seed U64] [--pool-max K]
                  [--perturb K] [--keep-prefix K] [--escape-slack K] [--stop-first] [--out PATH]
-  sortnet lns --in <network-file> [--geom slice|layers|wires] [--len K] [--stride S]
+  sortnet lns (--in <network-file> | --target <ID> | --targets <CSV>)
+              [--geom slice|layers|wires] [--len K] [--stride S]
               [--band-wires M] [--layer-span L] [--mode reduce|neutral|depth] [--drop K]
               [--max-depth D] [--encoding auto|slot|layer] [--threads T] [--round-ms MS]
               [--portfolio-ms MS] [--window-ms MS] [--seeds K] [--batch K] [--rng-seed U64]
               [--sched flat16|ccd0-8t|ccd1-8t|dual16|split-ccd] [--stage1-ms MS] [--stage2-ms MS]
+              [--secs S] [--out-dir DIR] [--win-timeout-ms MS] [--escape-slack K]
+              [--self-dual auto|on|off] [--telemetry-secs F] [--checkpoint-secs S]
+              [--max-queue K] [--rotate-secs S] [--baselines-dir DIR] [--layer-spans 3,4]
+              [--visualis-spool DIR] [--experiment-id ID] [--session-dir DIR]
               [--no-lpt] [--no-escalate] [--out PATH]
   sortnet cegar --n <N> --depth <D> [--max-size S] [--prefix none|first|green]
                 [--dual-sym] [--no-endgame] [--threads T] [--round-ms MS]
@@ -60,8 +67,52 @@ fn usage() -> ! {
   sortnet calibrate [--certify-dir DIR]
   sortnet topo
   sortnet visualis-smoke --spool <DIR> [--experiment-id ID]"
-    );
+}
+
+fn usage() -> ! {
+    eprintln!("{}", usage_text());
     process::exit(2);
+}
+
+fn init_marathon_telemetry(
+    args: &[String],
+    prefix: &str,
+    title: &str,
+    description: &str,
+    cadence_secs: f64,
+) -> (A2Runtime, VisualisPublisher) {
+    let spool_override = parse_flag_value(args, "--visualis-spool").map(PathBuf::from);
+    let session_dir = parse_flag_value(args, "--session-dir").map(PathBuf::from);
+    let a2 = A2Runtime::from_env(session_dir, spool_override);
+    let exp_id =
+        parse_flag_value(args, "--experiment-id").unwrap_or_else(|| make_experiment_id(prefix));
+    let session = a2.session.as_ref().map(|sid| SessionMeta {
+        id: sid.clone(),
+        title: "sortnet split-ccd marathon".to_string(),
+        group_id: prefix.to_string(),
+        group_title: title.to_string(),
+        planned_trials: None,
+    });
+    let mut publisher = VisualisPublisher::new_marathon(
+        VisualisConfig {
+            spool_root: a2.visualis_spool.clone(),
+            experiment_id: exp_id,
+            title: title.to_string(),
+            description: description.to_string(),
+            session: session.clone(),
+            cadence_secs,
+        },
+        Some(&a2),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("visualis init error: {e}");
+        process::exit(1);
+    });
+    if let Err(e) = publisher.init(title, description, session.as_ref(), Some(&a2)) {
+        eprintln!("visualis definition error: {e}");
+        process::exit(1);
+    }
+    (a2, publisher)
 }
 
 fn init_telemetry(
@@ -607,7 +658,175 @@ fn cmd_evolve(args: &[String]) {
     });
 }
 
+fn resolve_marathon_targets(args: &[String]) -> Vec<MarathonTarget> {
+    if let Some(in_path) = parse_flag_value(args, "--in") {
+        let net = load_network_file(Path::new(&in_path)).unwrap_or_else(|e| {
+            eprintln!("error loading {in_path}: {e}");
+            process::exit(1);
+        });
+        let id = net
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("N{}L{}D{}", net.n, net.size(), net.depth()));
+        return vec![MarathonTarget {
+            id,
+            published_size: net.size(),
+            published_depth: net.depth(),
+            initial_network: net,
+        }];
+    }
+
+    let baselines_dir =
+        parse_flag_value(args, "--baselines-dir").unwrap_or_else(|| "baselines".to_string());
+    let entries = load_baselines_dir(Path::new(&baselines_dir)).unwrap_or_else(|e| {
+        eprintln!("error loading baselines from {baselines_dir}: {e}");
+        process::exit(1);
+    });
+
+    let raw_ids: Vec<String> = if let Some(csv) = parse_flag_value(args, "--targets") {
+        csv.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else if let Some(single) = parse_flag_value(args, "--target") {
+        vec![single]
+    } else {
+        usage()
+    };
+
+    if raw_ids.is_empty() {
+        eprintln!("error: --targets must contain at least one target ID");
+        process::exit(2);
+    }
+
+    raw_ids
+        .into_iter()
+        .map(|tid| {
+            let entry = find_baseline(&entries, &tid).unwrap_or_else(|| {
+                eprintln!("error: target '{tid}' not found in {baselines_dir}");
+                process::exit(2);
+            });
+            MarathonTarget {
+                id: entry.id.clone(),
+                published_size: entry.claimed_size,
+                published_depth: entry.claimed_depth,
+                initial_network: entry.network.clone(),
+            }
+        })
+        .collect()
+}
+
 fn cmd_lns(args: &[String]) {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        println!("{}", usage_text());
+        return;
+    }
+
+    let sched_opt = parse_flag_value(args, "--sched").map(|s| {
+        SchedMode::parse(&s).unwrap_or_else(|| {
+            eprintln!("unknown --sched '{s}' (expected flat16|ccd0-8t|ccd1-8t|dual16|split-ccd)");
+            process::exit(2);
+        })
+    });
+    let marathon_secs = parse_flag_value(args, "--secs").and_then(|s| s.parse::<u64>().ok());
+
+    // Enter continuous unattended split-ccd marathon mode when `--secs` is passed with `--sched split-ccd`
+    // (or when `--target`/`--targets` is given with `--sched split-ccd`).
+    if sched_opt == Some(SchedMode::SplitCcd)
+        && (marathon_secs.is_some()
+            || has_flag(args, "--target")
+            || has_flag(args, "--targets"))
+    {
+        let targets = resolve_marathon_targets(args);
+        let secs = marathon_secs.unwrap_or(3600).max(1);
+        let out_dir = parse_flag_value(args, "--out-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("results/marathon"));
+        let win_timeout_ms = parse_flag_value(args, "--win-timeout-ms")
+            .or_else(|| parse_flag_value(args, "--stage1-ms"))
+            .or_else(|| parse_flag_value(args, "--window-ms"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(15_000)
+            .max(250);
+        let escape_slack = parse_flag_value(args, "--escape-slack")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2)
+            .max(1);
+        let self_dual = parse_flag_value(args, "--self-dual")
+            .map(|s| {
+                SelfDualPolicy::parse(&s).unwrap_or_else(|| {
+                    eprintln!("unknown --self-dual '{s}' (expected auto|on|off)");
+                    process::exit(2);
+                })
+            })
+            .unwrap_or(SelfDualPolicy::Auto);
+        let telemetry_secs = parse_flag_value(args, "--telemetry-secs")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(3.0)
+            .clamp(1.0, 60.0);
+        let checkpoint_secs = parse_flag_value(args, "--checkpoint-secs")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(300)
+            .max(30);
+        let max_queue = parse_flag_value(args, "--max-queue")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(64)
+            .max(4);
+        let rotate_secs = parse_flag_value(args, "--rotate-secs")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1800)
+            .max(60);
+        let seed = parse_flag_value(args, "--rng-seed")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0x5A71_1450_BEEF_CAFE);
+        let layer_spans: Vec<usize> = parse_flag_value(args, "--layer-spans")
+            .map(|csv| {
+                csv.split(',')
+                    .filter_map(|p| p.trim().parse::<usize>().ok())
+                    .filter(|&k| k >= 1 && k <= 8)
+                    .collect()
+            })
+            .filter(|v: &Vec<usize>| !v.is_empty())
+            .unwrap_or_else(|| vec![3, 4]);
+        let evolver_burst_secs = if secs <= 30 { 2.5 } else { 4.0 };
+
+        let label = targets
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>()
+            .join("-");
+        let prefix = format!("marathon-{label}");
+        let (a2, mut telemetry) = init_marathon_telemetry(
+            args,
+            &prefix,
+            &format!("sortnet split-ccd marathon {label}"),
+            "Heterogeneous CCD1 SWAR evolver + CCD0 8x1T incremental CEGAR SAT-LNS marathon",
+            telemetry_secs,
+        );
+        check_a2_or_exit(&a2, &mut telemetry, "marathon");
+
+        let mcfg = MarathonConfig {
+            targets,
+            secs,
+            rotate_secs,
+            out_dir,
+            win_timeout_ms,
+            escape_slack,
+            self_dual,
+            max_queue,
+            telemetry_secs,
+            checkpoint_secs,
+            seed,
+            layer_spans,
+            evolver_burst_secs,
+            ccd0_workers: 0,
+            ccd1_workers: 0,
+        };
+        let _ = run_split_ccd_marathon(&mcfg, &a2, &mut telemetry);
+        return;
+    }
+
     let in_path = parse_flag_value(args, "--in").unwrap_or_else(|| usage());
     let net = load_network_file(Path::new(&in_path)).unwrap_or_else(|e| {
         eprintln!("error loading {in_path}: {e}");
@@ -653,12 +872,6 @@ fn cmd_lns(args: &[String]) {
     let seed = parse_flag_value(args, "--rng-seed")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0x5A71_1450_BEEF_CAFE);
-    let sched_opt = parse_flag_value(args, "--sched").map(|s| {
-        SchedMode::parse(&s).unwrap_or_else(|| {
-            eprintln!("unknown --sched '{s}' (expected flat16|ccd0-8t|ccd1-8t|dual16|split-ccd)");
-            process::exit(2);
-        })
-    });
     let stage1_ms = parse_flag_value(args, "--stage1-ms").and_then(|s| s.parse::<u64>().ok());
     let stage2_ms = parse_flag_value(args, "--stage2-ms").and_then(|s| s.parse::<u64>().ok());
     let lpt_sort = !has_flag(args, "--no-lpt");
