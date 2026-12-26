@@ -23,7 +23,7 @@ use sortnet::marathon::{
     MarathonConfig, MarathonTarget, SelfDualPolicy, run_split_ccd_marathon,
 };
 use sortnet::network::Network;
-use sortnet::topology::{CpuTopology, SchedMode, ScopedAffinity};
+use sortnet::topology::{CpuTopology, SchedMode, ScopedAffinity, parse_cpu_list};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,6 +58,7 @@ fn usage_text() -> &'static str {
               [--secs S] [--out-dir DIR] [--win-timeout-ms MS] [--escape-slack K]
               [--self-dual auto|on|off] [--telemetry-secs F] [--checkpoint-secs S]
               [--max-queue K] [--rotate-secs S] [--baselines-dir DIR] [--layer-spans 3,4]
+              [--ccd0-cpus LIST] [--ccd1-cpus LIST] [--ccd0-workers K] [--ccd1-workers K]
               [--visualis-spool DIR] [--experiment-id ID] [--session-dir DIR]
               [--no-lpt] [--no-escalate] [--out PATH]
   sortnet cegar --n <N> --depth <D> [--max-size S] [--prefix none|first|green]
@@ -789,6 +790,18 @@ fn cmd_lns(args: &[String]) {
             })
             .filter(|v: &Vec<usize>| !v.is_empty())
             .unwrap_or_else(|| vec![3, 4]);
+        let ccd0_cpus: Vec<usize> = parse_flag_value(args, "--ccd0-cpus")
+            .map(|s| parse_cpu_list(&s))
+            .unwrap_or_default();
+        let ccd1_cpus: Vec<usize> = parse_flag_value(args, "--ccd1-cpus")
+            .map(|s| parse_cpu_list(&s))
+            .unwrap_or_default();
+        let ccd0_workers = parse_flag_value(args, "--ccd0-workers")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let ccd1_workers = parse_flag_value(args, "--ccd1-workers")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         let evolver_burst_secs = if secs <= 30 { 2.5 } else { 4.0 };
 
         let label = targets
@@ -820,8 +833,10 @@ fn cmd_lns(args: &[String]) {
             seed,
             layer_spans,
             evolver_burst_secs,
-            ccd0_workers: 0,
-            ccd1_workers: 0,
+            ccd0_workers,
+            ccd1_workers,
+            ccd0_cpus,
+            ccd1_cpus,
         };
         let _ = run_split_ccd_marathon(&mcfg, &a2, &mut telemetry);
         return;

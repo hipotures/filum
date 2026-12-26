@@ -102,6 +102,8 @@ pub struct MarathonConfig {
     pub evolver_burst_secs: f64,
     pub ccd0_workers: usize,
     pub ccd1_workers: usize,
+    pub ccd0_cpus: Vec<usize>,
+    pub ccd1_cpus: Vec<usize>,
 }
 
 /// Summary returned when a marathon finishes or is interrupted.
@@ -689,6 +691,103 @@ fn try_flush_telemetry(pub_v: &mut VisualisPublisher, force: bool, status: Optio
     }
 }
 
+/// Reads Linux cgroup v2 `cpu.max` integer core ceiling (rounded down, minimum 1).
+#[cfg(target_os = "linux")]
+fn detect_cgroup_cpu_quota() -> Option<usize> {
+    let cgroup_file = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel_path = cgroup_file
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim();
+    let full = if rel_path.is_empty() || rel_path == "/" {
+        PathBuf::from("/sys/fs/cgroup/cpu.max")
+    } else {
+        PathBuf::from("/sys/fs/cgroup")
+            .join(rel_path.trim_start_matches('/'))
+            .join("cpu.max")
+    };
+    let raw = std::fs::read_to_string(full).ok()?;
+    let mut parts = raw.split_whitespace();
+    let quota_str = parts.next()?;
+    if quota_str == "max" {
+        return None;
+    }
+    let quota = quota_str.parse::<u64>().ok()?;
+    let period = parts.next()?.parse::<u64>().ok()?;
+    if period == 0 {
+        return None;
+    }
+    Some(((quota / period) as usize).max(1))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_cgroup_cpu_quota() -> Option<usize> {
+    None
+}
+
+/// Resolves disjoint CCD0 and CCD1 CPU sets without oversubscribing inside sandboxes
+/// where `/sys/devices/system/cpu/` is hidden (`bwrap` `cpu-strict`).
+pub fn resolve_split_ccd_cpus(
+    topo: &CpuTopology,
+    explicit_ccd0: &[usize],
+    explicit_ccd1: &[usize],
+    ccd0_workers: usize,
+    ccd1_workers: usize,
+    cgroup_quota: Option<usize>,
+) -> (Vec<usize>, Vec<usize>, &'static str) {
+    let (mut c0, mut c1, source) = if !explicit_ccd0.is_empty() || !explicit_ccd1.is_empty() {
+        let a = if !explicit_ccd0.is_empty() {
+            explicit_ccd0.to_vec()
+        } else {
+            topo.ccd0_physical().to_vec()
+        };
+        let b = if !explicit_ccd1.is_empty() {
+            explicit_ccd1.to_vec()
+        } else {
+            topo.ccd1_physical().to_vec()
+        };
+        (a, b, "explicit")
+    } else if topo.ccds.len() >= 2 {
+        (
+            topo.ccd0_physical().to_vec(),
+            topo.ccd1_physical().to_vec(),
+            "sysfs",
+        )
+    } else {
+        // Fallback when sysfs L3 topology is unavailable (e.g. inside bwrap):
+        // Never duplicate the full logical CPU list across both CCDs.
+        let all = topo.ccd0_physical();
+        let budget = match cgroup_quota {
+            Some(q) => q.min(all.len()).max(2),
+            None => (all.len() / 2).max(2).min(all.len()),
+        };
+        let half = (budget / 2).max(1);
+        let a = all[..half.min(all.len())].to_vec();
+        let b_start = half.min(all.len());
+        let b_end = (half * 2).min(all.len());
+        let b = if b_start < b_end {
+            all[b_start..b_end].to_vec()
+        } else {
+            a.clone()
+        };
+        (a, b, "fallback-bounded")
+    };
+
+    if ccd0_workers > 0 {
+        c0.truncate(ccd0_workers.max(1));
+    }
+    if ccd1_workers > 0 {
+        c1.truncate(ccd1_workers.max(1));
+    }
+    if c0.is_empty() {
+        c0.push(0);
+    }
+    if c1.is_empty() {
+        c1.push(c0[0]);
+    }
+    (c0, c1, source)
+}
+
 /// Runs the continuous unattended `split-ccd` marathon until `cfg.secs` expires or `.a2/stop`
 /// is signaled (exits with [`A2_EXIT_STOPPED`] = `75` if stopped by A2).
 pub fn run_split_ccd_marathon(
@@ -698,26 +797,15 @@ pub fn run_split_ccd_marathon(
 ) -> MarathonSummary {
     assert!(!cfg.targets.is_empty(), "marathon requires at least one target");
     let topo = CpuTopology::detect();
-    let ccd0_all = topo.ccd0_physical();
-    let ccd1_all = topo.ccd1_physical();
-    let ccd0_cpus: Vec<usize> = if cfg.ccd0_workers == 0 {
-        ccd0_all.to_vec()
-    } else {
-        ccd0_all
-            .iter()
-            .copied()
-            .take(cfg.ccd0_workers.max(1))
-            .collect()
-    };
-    let ccd1_cpus: Vec<usize> = if cfg.ccd1_workers == 0 {
-        ccd1_all.to_vec()
-    } else {
-        ccd1_all
-            .iter()
-            .copied()
-            .take(cfg.ccd1_workers.max(1))
-            .collect()
-    };
+    let quota = detect_cgroup_cpu_quota();
+    let (ccd0_cpus, ccd1_cpus, ccd_source) = resolve_split_ccd_cpus(
+        &topo,
+        &cfg.ccd0_cpus,
+        &cfg.ccd1_cpus,
+        cfg.ccd0_workers,
+        cfg.ccd1_workers,
+        quota,
+    );
     let n_ccd0 = ccd0_cpus.len().max(1);
     let n_ccd1 = ccd1_cpus.len().max(1);
     let layer_spans = if cfg.layer_spans.is_empty() {
@@ -782,15 +870,18 @@ pub fn run_split_ccd_marathon(
     );
 
     println!(
-        "marathon(split-ccd) START: targets=[{}] secs={} ccd0={:?} ccd1={:?} win_timeout_ms={} escape_slack={} self_dual={} out_dir={} telemetry_secs={:.1}",
+        "marathon(split-ccd) START: targets=[{}] secs={} ccd_src={} ccd0={:?} ccd1={:?} total_workers={} quota={:?} win_timeout_ms={} escape_slack={} self_dual={} out_dir={} telemetry_secs={:.1}",
         cfg.targets
             .iter()
             .map(|t| t.id.as_str())
             .collect::<Vec<_>>()
             .join(","),
         cfg.secs,
+        ccd_source,
         ccd0_cpus,
         ccd1_cpus,
+        n_ccd0 + n_ccd1,
+        quota,
         cfg.win_timeout_ms,
         cfg.escape_slack,
         cfg.self_dual.as_str(),
@@ -830,6 +921,10 @@ pub fn run_split_ccd_marathon(
         ConfigRow {
             key: "ccd1_cpus".to_string(),
             value: format!("{ccd1_cpus:?}"),
+        },
+        ConfigRow {
+            key: "ccd_source".to_string(),
+            value: ccd_source.to_string(),
         },
         ConfigRow {
             key: "win_timeout_ms".to_string(),
@@ -1784,5 +1879,39 @@ mod tests {
         assert_eq!(SelfDualPolicy::parse("on"), Some(SelfDualPolicy::On));
         assert_eq!(SelfDualPolicy::parse("off"), Some(SelfDualPolicy::Off));
         assert_eq!(SelfDualPolicy::parse("bogus"), None);
+    }
+
+    #[test]
+    fn test_resolve_split_ccd_cpus_prevents_bwrap_oversubscription() {
+        let single_fake = CpuTopology {
+            total_logical_cpus: 32,
+            ccds: vec![crate::topology::CoreGroup {
+                id: 0,
+                l3_size_bytes: 0,
+                physical_cpus: (0..32).collect(),
+                smt_siblings: Vec::new(),
+            }],
+            is_asymmetric_l3: false,
+        };
+        // Without explicit lists and no quota: cap to 16 total (8+8), never 32+32=64.
+        let (c0, c1, src) = resolve_split_ccd_cpus(&single_fake, &[], &[], 0, 0, None);
+        assert_eq!(src, "fallback-bounded");
+        assert_eq!(c0.len(), 8);
+        assert_eq!(c1.len(), 8);
+        assert_eq!(c0, (0..8).collect::<Vec<_>>());
+        assert_eq!(c1, (8..16).collect::<Vec<_>>());
+
+        // With explicit CPU lists: honor them verbatim even when sysfs is missing.
+        let (e0, e1, esrc) = resolve_split_ccd_cpus(
+            &single_fake,
+            &(0..8).collect::<Vec<_>>(),
+            &(8..16).collect::<Vec<_>>(),
+            0,
+            0,
+            Some(16),
+        );
+        assert_eq!(esrc, "explicit");
+        assert_eq!(e0, (0..8).collect::<Vec<_>>());
+        assert_eq!(e1, (8..16).collect::<Vec<_>>());
     }
 }
