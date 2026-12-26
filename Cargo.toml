@@ -1,0 +1,22 @@
+[package]
+name = "sortnet"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust sorting network research engine powered by nodus"
+
+[lib]
+name = "sortnet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sortnet"
+path = "src/main.rs"
+
+[dependencies]
+nodus = { path = "../nodus" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,1575 @@
+//! Exact Window SAT-LNS (Destroy-and-Repair) synthesis engine powered by `nodus`.
+//!
+//! Given a valid sorting network `P o M o S`, removes middle window `M` (size `k`)
+//! and synthesizes a replacement `M'` of size `k - target_drop` (or same size `k`
+//! with a blocking clause for neutral jumps, or strictly fewer layers).
+//!
+//! Key optimizations:
+//! - Exact surviving output set `O(P)` computed via `core`'s bit-sliced `OutputBitset`.
+//! - **Exact suffix-equivalence feasibility**: `M'(x)` only needs `S(M'(x))` to be sorted,
+//!   NOT `M'(x) == M(x)`. Suffix `S` is chained unconditionally with full constant folding.
+//! - Three window geometries:
+//!   1. `ComparatorSlice`: contiguous comparator slice `[start..start+len]`.
+//!   2. `LayerSlice`: contiguous parallel ASAP layer slice `[start_layer..start_layer+num_layers]`.
+//!   3. `WireSubset`: localized active-wire subset `m <= 12` across `[start_layer..end_layer]`
+//!      with exact chained fixed crossing gates!
+//! - Both `Slot` encoding (exact comparator count + disjoint-commutation symmetry breaking)
+//!   and `Layer` encoding (ASAP-push + Sinz size cap + parallel depth control).
+//! - Hybrid CEGAR via `nodus`: 1T incremental Solver -> multi-thread `PortfolioSolver` escalation.
+
+use std::collections::HashSet;
+use std::time::Instant;
+
+use nodus::{Lit, PinMode, SolveBudget, SolveStatus, SolverConfig};
+
+use crate::network::{
+    Comparator, MAX_BITSET_N, Network, compute_depth, compute_layers, is_sorted_bits,
+    output_bitset_of_comparators, suffix_is_sorted,
+};
+use crate::sat_common::{
+    CnfBuilder, SatTelemetry, Signal, dual_vector, encode_at_most_k_sinz,
+    encode_comparator_fixed_signal, encode_comparator_guarded_signal, encode_exactly_one,
+    encode_fixed_suffix_and_assert_sorted, encode_passthrough_guarded_signal, mirror_comparator,
+    propagate_fixed_u32, select_diverse_vectors,
+};
+use crate::verifier::{collect_failing_inputs_diverse, verify_exhaustive_swar_comparators};
+
+/// Geometry of the extracted window `M` inside `P o M o S`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowGeometry {
+    /// Contiguous slice of comparators `[start..start+len]` in chronological order.
+    ComparatorSlice { start: usize, len: usize },
+    /// Contiguous slice of ASAP parallel layers `[start_layer..start_layer+num_layers]`.
+    LayerSlice {
+        start_layer: usize,
+        num_layers: usize,
+    },
+    /// Localized subset of active wires (`m <= 12`) inside `[start_layer..end_layer]`.
+    /// Any crossing gate touching one wire inside `wires` and one outside is modeled
+    /// as an exact fixed gate between mutable segments.
+    WireSubset {
+        start_layer: usize,
+        end_layer: usize,
+        wires: Vec<u8>,
+    },
+}
+
+/// Optimization objective for replacing window `M` (size `k`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LnsMode {
+    /// Synthesize a strictly smaller replacement `M'` of size `<= k - target_drop`.
+    ReduceSize { target_drop: usize },
+    /// Synthesize a structurally distinct valid replacement `M'` of size `<= k`.
+    NeutralJump,
+    /// Synthesize a valid replacement `M'` of size `<= k` using at most `max_layers` parallel layers.
+    ReduceDepth { max_layers: usize },
+}
+
+/// SAT encoding style for the middle window `M'`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowEncoding {
+    /// Automatically choose `Slot` for comparator-slice/wire-subset size reduction,
+    /// and `Layer` for layer-slice / depth reduction.
+    Auto,
+    /// Sequential comparator slots (exact count `K`, disjoint-commutation canonical order).
+    Slot,
+    /// Parallel ASAP layers (ASAP-push + Sinz size cap).
+    Layer,
+}
+
+/// Configuration for [`optimize_window`].
+#[derive(Clone, Debug)]
+pub struct LnsConfig {
+    pub mode: LnsMode,
+    pub encoding: WindowEncoding,
+    /// Optional global depth limit on the reconstructed full network `P o M' o S`.
+    pub max_depth_limit: Option<usize>,
+    /// Number of extra idle/neighbor wires (outside `M`'s touched wires) to allow in `M'`.
+    pub allow_extra_wires: usize,
+    /// Initial curated failing seed vectors drawn from `O(P)` where `P o S` fails.
+    pub initial_seeds: usize,
+    /// Maximum diverse counterexamples injected per CEGAR round.
+    pub batch_size: usize,
+    pub max_cegar_rounds: usize,
+    /// Per-round 1T incremental timeout before escalating to `PortfolioSolver`.
+    pub round_timeout_ms: u64,
+    pub portfolio_threads: usize,
+    pub portfolio_pin: PinMode,
+    pub portfolio_timeout_ms: u64,
+    pub window_timeout_ms: u64,
+    pub use_sym_break: bool,
+    pub seed: u64,
+}
+
+impl Default for LnsConfig {
+    fn default() -> Self {
+        Self {
+            mode: LnsMode::ReduceSize { target_drop: 1 },
+            encoding: WindowEncoding::Auto,
+            max_depth_limit: None,
+            allow_extra_wires: 0,
+            initial_seeds: 48,
+            batch_size: 24,
+            max_cegar_rounds: 40,
+            round_timeout_ms: 8_000,
+            portfolio_threads: 16,
+            portfolio_pin: PinMode::Off,
+            portfolio_timeout_ms: 60_000,
+            window_timeout_ms: 120_000,
+            use_sym_break: true,
+            seed: 0x5A71_1450_BEEF_CAFE,
+        }
+    }
+}
+
+/// Outcome status of a single SAT-LNS window optimization attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LnsStatus {
+    /// Found a strictly improved (smaller or shallower) exhaustively verified network.
+    Improved,
+    /// Found a distinct valid neutral-jump network at the same size.
+    Neutral,
+    /// Proved no valid replacement exists within this window/mode/encoding.
+    Unsat,
+    /// Exceeded time or CEGAR round limit.
+    Timeout,
+    /// Window invalid, empty, or already trivial (skipped without SAT call).
+    Skipped,
+}
+
+/// Result of a single [`optimize_window`] call.
+#[derive(Clone, Debug)]
+pub struct LnsResult {
+    pub status: LnsStatus,
+    pub network: Option<Network>,
+    pub old_size: usize,
+    pub new_size: usize,
+    pub old_depth: usize,
+    pub new_depth: usize,
+    pub window_k: usize,
+    pub active_wires: usize,
+    pub op_size: usize,
+    pub failing_ps_count: usize,
+    pub final_test_count: usize,
+    pub telemetry: SatTelemetry,
+}
+
+/// Segment inside an extracted window (enables exact handling of crossing gates in `WireSubset`).
+#[derive(Clone, Debug)]
+enum MidSegment {
+    /// Mutable slot region of `slot_count` sequential comparators over `active_wires`.
+    MutableSlots {
+        target_cap: usize,
+    },
+    /// Mutable parallel layer region of `num_layers` layers over `active_wires`.
+    MutableLayers {
+        num_layers: usize,
+    },
+    /// Exact fixed crossing comparator between mutable regions.
+    FixedGate(Comparator),
+}
+
+struct ExtractedWindow {
+    n: usize,
+    prefix: Vec<Comparator>,
+    segments: Vec<MidSegment>,
+    suffix: Vec<Comparator>,
+    active_wires: Vec<u8>,
+    window_k: usize,
+    target_k: usize,
+    orig_mid_flat: Vec<Comparator>,
+    /// For non-trivial boundary duplicate prohibition: last comparator on each wire from `prefix`.
+    prefix_last_on_wire: Vec<Option<Comparator>>,
+    /// First comparator on each wire from `suffix`.
+    suffix_first_on_wire: Vec<Option<Comparator>>,
+    use_layer_form: bool,
+    self_dual: bool,
+}
+
+fn compute_last_on_wire(n: usize, comps: &[Comparator]) -> Vec<Option<Comparator>> {
+    let mut last = vec![None; n];
+    for &c in comps {
+        last[c.i as usize] = Some(c);
+        last[c.j as usize] = Some(c);
+    }
+    last
+}
+
+fn compute_first_on_wire(n: usize, comps: &[Comparator]) -> Vec<Option<Comparator>> {
+    let mut first = vec![None; n];
+    for &c in comps {
+        if first[c.i as usize].is_none() {
+            first[c.i as usize] = Some(c);
+        }
+        if first[c.j as usize].is_none() {
+            first[c.j as usize] = Some(c);
+        }
+    }
+    first
+}
+
+fn extract_window(
+    net: &Network,
+    geom: &WindowGeometry,
+    cfg: &LnsConfig,
+    extra_layers: usize,
+    self_dual_req: bool,
+) -> Option<ExtractedWindow> {
+    let n = net.n;
+    let total = net.comparators.len();
+    if total == 0 || n <= 1 {
+        return None;
+    }
+
+    let (prefix, mid_items, suffix, orig_layer_count, forced_wires, default_layer_form): (
+        Vec<Comparator>,
+        Vec<(bool, Comparator)>, // (is_mutable, comp)
+        Vec<Comparator>,
+        usize,
+        Option<Vec<u8>>,
+        bool,
+    ) = match geom {
+        WindowGeometry::ComparatorSlice { start, len } => {
+            if *start >= total || *len == 0 {
+                return None;
+            }
+            let end = (*start + *len).min(total);
+            let p = net.comparators[..*start].to_vec();
+            let m: Vec<(bool, Comparator)> = net.comparators[*start..end]
+                .iter()
+                .map(|&c| (true, c))
+                .collect();
+            let s = net.comparators[end..].to_vec();
+            let ld = compute_depth(n, &net.comparators[*start..end]);
+            (p, m, s, ld, None, false)
+        }
+        WindowGeometry::LayerSlice {
+            start_layer,
+            num_layers,
+        } => {
+            let layers = compute_layers(n, &net.comparators);
+            if *start_layer >= layers.len() || *num_layers == 0 {
+                return None;
+            }
+            let end_layer = (*start_layer + *num_layers).min(layers.len());
+            let mut p = Vec::new();
+            for l in &layers[..*start_layer] {
+                p.extend_from_slice(l);
+            }
+            let mut m = Vec::new();
+            for l in &layers[*start_layer..end_layer] {
+                for &c in l {
+                    m.push((true, c));
+                }
+            }
+            let mut s = Vec::new();
+            for l in &layers[end_layer..] {
+                s.extend_from_slice(l);
+            }
+            (p, m, s, end_layer - *start_layer, None, true)
+        }
+        WindowGeometry::WireSubset {
+            start_layer,
+            end_layer,
+            wires,
+        } => {
+            let layers = compute_layers(n, &net.comparators);
+            if *start_layer >= layers.len() || *end_layer <= *start_layer {
+                return None;
+            }
+            let end_l = (*end_layer).min(layers.len());
+            let mut wmask = vec![false; n];
+            let mut wset = Vec::new();
+            for &w in wires {
+                if (w as usize) < n && !wmask[w as usize] {
+                    wmask[w as usize] = true;
+                    wset.push(w);
+                }
+            }
+            wset.sort_unstable();
+            if wset.len() < 2 {
+                return None;
+            }
+
+            let mut p = Vec::new();
+            for l in &layers[..*start_layer] {
+                p.extend_from_slice(l);
+            }
+            // Keep every comparator outside `wset x wset` inline as a fixed gate so
+            // chronological ordering with crossing gates on shared outside wires is 100% exact.
+            // (Pure outside gates on constant wires fold to 0 clauses via `Signal`.)
+            let mut m = Vec::new();
+            for l in &layers[*start_layer..end_l] {
+                for &c in l {
+                    let in_i = wmask[c.i as usize];
+                    let in_j = wmask[c.j as usize];
+                    if in_i && in_j {
+                        m.push((true, c));
+                    } else {
+                        m.push((false, c));
+                    }
+                }
+            }
+            let mut s = Vec::new();
+            for l in &layers[end_l..] {
+                s.extend_from_slice(l);
+            }
+            (p, m, s, end_l - *start_layer, Some(wset), true)
+        }
+    };
+
+    let orig_mid_flat: Vec<Comparator> = mid_items
+        .iter()
+        .filter_map(|&(is_mut, c)| is_mut.then_some(c))
+        .collect();
+    let window_k = orig_mid_flat.len();
+    if window_k == 0 {
+        return None;
+    }
+
+    let target_k = match cfg.mode {
+        LnsMode::ReduceSize { target_drop } => {
+            if target_drop == 0 || target_drop > window_k {
+                return None;
+            }
+            window_k - target_drop
+        }
+        LnsMode::NeutralJump => window_k,
+        LnsMode::ReduceDepth { .. } => window_k,
+    };
+
+    // Determine active wires for mutable segments (close under wire reversal if `self_dual_req`).
+    let active_wires: Vec<u8> = if let Some(fw) = forced_wires {
+        if self_dual_req {
+            let mut mask = vec![false; n];
+            for &w in &fw {
+                mask[w as usize] = true;
+                mask[n - 1 - w as usize] = true;
+            }
+            (0..n).filter(|&i| mask[i]).map(|i| i as u8).collect()
+        } else {
+            fw
+        }
+    } else {
+        let mut mask = vec![false; n];
+        for &c in &orig_mid_flat {
+            mask[c.i as usize] = true;
+            mask[c.j as usize] = true;
+            if self_dual_req {
+                mask[n - 1 - c.i as usize] = true;
+                mask[n - 1 - c.j as usize] = true;
+            }
+        }
+        if cfg.allow_extra_wires > 0 {
+            let mut added = 0usize;
+            for i in 0..n {
+                if added >= cfg.allow_extra_wires {
+                    break;
+                }
+                if !mask[i] {
+                    let near_active = (i > 0 && mask[i - 1]) || (i + 1 < n && mask[i + 1]);
+                    if near_active {
+                        mask[i] = true;
+                        if self_dual_req {
+                            mask[n - 1 - i] = true;
+                        }
+                        added += 1;
+                    }
+                }
+            }
+        }
+        (0..n).filter(|&i| mask[i]).map(|i| i as u8).collect()
+    };
+
+    if active_wires.len() < 2 {
+        return None;
+    }
+
+    let use_layer_form = self_dual_req
+        || match (cfg.encoding, cfg.mode) {
+            (WindowEncoding::Slot, _) => false,
+            (WindowEncoding::Layer, _) => true,
+            (WindowEncoding::Auto, LnsMode::ReduceDepth { .. }) => true,
+            (WindowEncoding::Auto, _) => default_layer_form,
+        };
+
+    // Group contiguous mutable items into segments separated by any FixedGate.
+    let mut segments: Vec<MidSegment> = Vec::new();
+    let mut curr_mut: Vec<Comparator> = Vec::new();
+    let mut mutable_group_count = 0usize;
+    for &(is_mut, _) in &mid_items {
+        if is_mut {
+            mutable_group_count += 1;
+        }
+    }
+    let _ = mutable_group_count;
+
+    // Count runs so we can apply `target_drop` cleanly to the largest mutable run (or total layer cap).
+    let mut raw_runs: Vec<(bool, Vec<Comparator>)> = Vec::new();
+    for &(is_mut, c) in &mid_items {
+        if is_mut {
+            curr_mut.push(c);
+        } else {
+            if !curr_mut.is_empty() {
+                raw_runs.push((true, std::mem::take(&mut curr_mut)));
+            }
+            raw_runs.push((false, vec![c]));
+        }
+    }
+    if !curr_mut.is_empty() {
+        raw_runs.push((true, curr_mut));
+    }
+
+    // Trim leading/trailing FixedGates into prefix/suffix!
+    let mut start_idx = 0usize;
+    let mut end_idx = raw_runs.len();
+    let mut prefix = prefix;
+    let mut suffix = suffix;
+    while start_idx < end_idx && !raw_runs[start_idx].0 {
+        prefix.extend_from_slice(&raw_runs[start_idx].1);
+        start_idx += 1;
+    }
+    while end_idx > start_idx && !raw_runs[end_idx - 1].0 {
+        let mut g = raw_runs[end_idx - 1].1.clone();
+        g.append(&mut suffix);
+        suffix = g;
+        end_idx -= 1;
+    }
+    let runs = &raw_runs[start_idx..end_idx];
+    if runs.is_empty() {
+        return None;
+    }
+
+    if use_layer_form && runs.len() == 1 && runs[0].0 {
+        let num_layers = match cfg.mode {
+            LnsMode::ReduceDepth { max_layers } => max_layers,
+            _ => orig_layer_count.saturating_add(extra_layers),
+        };
+        if num_layers == 0 {
+            return None;
+        }
+        segments.push(MidSegment::MutableLayers { num_layers });
+    } else if runs.len() == 1 && runs[0].0 {
+        segments.push(MidSegment::MutableSlots {
+            target_cap: target_k,
+        });
+    } else {
+        // Multiple runs separated by crossing FixedGates (from WireSubset):
+        // Distribute total capacity `target_k` across mutable runs using a global Sinz cap.
+        let mut largest_mut_idx = None;
+        let mut largest_mut_len = 0usize;
+        for (idx, (is_mut, comps)) in runs.iter().enumerate() {
+            if *is_mut && comps.len() > largest_mut_len {
+                largest_mut_len = comps.len();
+                largest_mut_idx = Some(idx);
+            }
+        }
+        for (idx, (is_mut, comps)) in runs.iter().enumerate() {
+            if *is_mut {
+                if use_layer_form {
+                    let base_l = compute_depth(n, comps).max(1);
+                    let bonus = if Some(idx) == largest_mut_idx && !matches!(cfg.mode, LnsMode::ReduceDepth { .. }) {
+                        extra_layers
+                    } else {
+                        0
+                    };
+                    segments.push(MidSegment::MutableLayers {
+                        num_layers: base_l.saturating_add(bonus),
+                    });
+                } else {
+                    segments.push(MidSegment::MutableSlots {
+                        target_cap: comps.len(),
+                    });
+                }
+            } else {
+                for &g in comps {
+                    segments.push(MidSegment::FixedGate(g));
+                }
+            }
+        }
+    }
+
+    let prefix_last_on_wire = compute_last_on_wire(n, &prefix);
+    let suffix_first_on_wire = compute_first_on_wire(n, &suffix);
+
+    Some(ExtractedWindow {
+        n,
+        prefix,
+        segments,
+        suffix,
+        active_wires,
+        window_k,
+        target_k,
+        orig_mid_flat,
+        prefix_last_on_wire,
+        suffix_first_on_wire,
+        use_layer_form,
+        self_dual: self_dual_req && use_layer_form,
+    })
+}
+
+enum EncodedSegment {
+    Slots {
+        /// `slot_lits[t]` = list of `(Comparator, Lit)` choices for slot `t`.
+        slot_lits: Vec<Vec<(Comparator, Lit)>>,
+        /// Optional unused literal per slot (only when multiple runs allow dropping inside a run).
+        #[allow(dead_code)]
+        unused_lits: Vec<Option<Lit>>,
+        /// `wire_unused[t][local_idx]` is true iff no comparator in slot `t` touches `active_wires[local_idx]`.
+        /// Replaces O(m^3) per-gate passthrough clauses with O(m) clauses per test vector.
+        wire_unused: Vec<Vec<Lit>>,
+    },
+    Layers {
+        /// `layer_lits[l]` = list of `(Comparator, Lit)` in layer `l`.
+        layer_lits: Vec<Vec<(Comparator, Lit)>>,
+        /// `unused[l][local_wire_idx]`.
+        unused: Vec<Vec<Lit>>,
+    },
+    Fixed(Comparator),
+}
+
+struct WindowTopology {
+    n: usize,
+    active_wires: Vec<u8>,
+    wire_to_local: Vec<Option<usize>>,
+    segments: Vec<EncodedSegment>,
+    all_gate_lits: Vec<Lit>,
+}
+
+impl WindowTopology {
+    fn decode(&self, model: &[bool]) -> Vec<Comparator> {
+        let mut out = Vec::new();
+        for seg in &self.segments {
+            match seg {
+                EncodedSegment::Slots { slot_lits, .. } => {
+                    for choices in slot_lits {
+                        for &(c, lit) in choices {
+                            if model[lit.var_idx()] {
+                                out.push(c);
+                                break;
+                            }
+                        }
+                    }
+                }
+                EncodedSegment::Layers { layer_lits, .. } => {
+                    for choices in layer_lits {
+                        for &(c, lit) in choices {
+                            if model[lit.var_idx()] {
+                                out.push(c);
+                            }
+                        }
+                    }
+                }
+                EncodedSegment::Fixed(c) => out.push(*c),
+            }
+        }
+        out
+    }
+
+    fn blocking_clause(&self, model: &[bool]) -> Vec<Lit> {
+        let mut cl = Vec::with_capacity(self.all_gate_lits.len());
+        for &lit in &self.all_gate_lits {
+            cl.push(if model[lit.var_idx()] { !lit } else { lit });
+        }
+        cl
+    }
+}
+
+/// Computes which pairs `(i, j)` can fire (`v[i]==1 && v[j]==0`) for at least one `v in op_vectors`.
+/// Also computes whether each wire is constant (`Some(false)` or `Some(true)`) across `O(P)`.
+fn analyze_entry_set(
+    n: usize,
+    op_vectors: &[u32],
+    active_wires: &[u8],
+) -> (Vec<Option<bool>>, Vec<(Comparator, bool)>) {
+    let mut all_zero = vec![true; n];
+    let mut all_one = vec![true; n];
+    for &v in op_vectors {
+        for i in 0..n {
+            if ((v >> i) & 1) != 0 {
+                all_zero[i] = false;
+            } else {
+                all_one[i] = false;
+            }
+        }
+    }
+    let const_wires: Vec<Option<bool>> = (0..n)
+        .map(|i| {
+            if op_vectors.is_empty() {
+                None
+            } else if all_zero[i] {
+                Some(false)
+            } else if all_one[i] {
+                Some(true)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut pairs = Vec::new();
+    for a in 0..active_wires.len() {
+        for b in (a + 1)..active_wires.len() {
+            let i = active_wires[a];
+            let j = active_wires[b];
+            let mut fires = op_vectors.is_empty();
+            if !fires {
+                for &v in op_vectors {
+                    if ((v >> i) & 1) == 1 && ((v >> j) & 1) == 0 {
+                        fires = true;
+                        break;
+                    }
+                }
+            }
+            pairs.push((Comparator::new(i, j), fires));
+        }
+    }
+    (const_wires, pairs)
+}
+
+fn build_window_topology(
+    cnf: &mut CnfBuilder,
+    win: &ExtractedWindow,
+    cfg: &LnsConfig,
+    pair_info: &[(Comparator, bool)],
+) -> WindowTopology {
+    let n = win.n;
+    let m = win.active_wires.len();
+    let mut wire_to_local = vec![None; n];
+    for (idx, &w) in win.active_wires.iter().enumerate() {
+        wire_to_local[w as usize] = Some(idx);
+    }
+
+    let multiple_mutable = win
+        .segments
+        .iter()
+        .filter(|s| !matches!(s, MidSegment::FixedGate(_)))
+        .count()
+        > 1;
+    let allow_unused_slots = multiple_mutable;
+
+    let mut segments = Vec::with_capacity(win.segments.len());
+    let mut all_gate_lits = Vec::new();
+    // For compact exact Layer-form Sinz cardinality:
+    //   standard mode: sum(!u) == 2 * (#gates) <= 2 * target_k
+    //   self-dual mode: sum(!u_orbit) == #gates <= target_k (up to 19x fewer Sinz vars!)
+    let mut layer_active_u_lits: Vec<Lit> = Vec::new();
+    let mut pair_fires_map = vec![vec![true; n]; n];
+    for &(c, fires) in pair_info {
+        pair_fires_map[c.i as usize][c.j as usize] = fires;
+    }
+
+    for (seg_idx, seg) in win.segments.iter().enumerate() {
+        let is_first_seg = seg_idx == 0;
+        let is_last_seg = seg_idx + 1 == win.segments.len();
+
+        match seg {
+            MidSegment::FixedGate(c) => {
+                segments.push(EncodedSegment::Fixed(*c));
+            }
+            MidSegment::MutableSlots { target_cap, .. } => {
+                let mut slot_lits: Vec<Vec<(Comparator, Lit)>> = Vec::with_capacity(*target_cap);
+                let mut unused_lits: Vec<Option<Lit>> = Vec::with_capacity(*target_cap);
+                let mut wire_unused: Vec<Vec<Lit>> = Vec::with_capacity(*target_cap);
+
+                for t in 0..*target_cap {
+                    let mut choices = Vec::with_capacity(pair_info.len());
+                    let mut eo_lits = Vec::with_capacity(pair_info.len() + 1);
+                    for &(c, fires_entry) in pair_info {
+                        // Prune dead-on-entry comparator in very first slot of window.
+                        if is_first_seg && t == 0 && !fires_entry {
+                            continue;
+                        }
+                        // Prune immediate duplicate of prefix's last comparator on untouched wires.
+                        if is_first_seg
+                            && t == 0
+                            && win.prefix_last_on_wire[c.i as usize] == Some(c)
+                            && win.prefix_last_on_wire[c.j as usize] == Some(c)
+                        {
+                            continue;
+                        }
+                        // Prune immediate duplicate of suffix's first comparator on untouched wires.
+                        if is_last_seg
+                            && t + 1 == *target_cap
+                            && win.suffix_first_on_wire[c.i as usize] == Some(c)
+                            && win.suffix_first_on_wire[c.j as usize] == Some(c)
+                        {
+                            continue;
+                        }
+                        let lit = cnf.new_var();
+                        choices.push((c, lit));
+                        eo_lits.push(lit);
+                        all_gate_lits.push(lit);
+                    }
+                    let u_lit = if allow_unused_slots {
+                        let u = cnf.new_var();
+                        eo_lits.push(u);
+                        Some(u)
+                    } else {
+                        None
+                    };
+                    if eo_lits.is_empty() {
+                        cnf.add_clause(&[]);
+                    } else {
+                        encode_exactly_one(cnf, &eo_lits);
+                    }
+                    // Build O(m) topology-level wire-unused indicators for slot `t`:
+                    // `uw` is true iff no comparator in `choices` touches wire `w`.
+                    let mut w_unused_t = Vec::with_capacity(m);
+                    for &w in &win.active_wires {
+                        let uw = cnf.new_var();
+                        let mut clause = Vec::with_capacity(m + 1);
+                        clause.push(uw);
+                        for &(c, gl) in &choices {
+                            if c.i == w || c.j == w {
+                                cnf.add_binary(!gl, !uw);
+                                clause.push(gl);
+                            }
+                        }
+                        cnf.add_clause(&clause);
+                        w_unused_t.push(uw);
+                    }
+
+                    slot_lits.push(choices);
+                    unused_lits.push(u_lit);
+                    wire_unused.push(w_unused_t);
+                }
+
+                // Symmetry breaking between consecutive slots:
+                // 1. Trailing unused slots (u[t] => u[t+1]).
+                // 2. Forbid identical consecutive comparators.
+                // 3. Canonical lex order on disjoint consecutive comparators.
+                for t in 0..target_cap.saturating_sub(1) {
+                    if let (Some(ut), Some(ut1)) = (unused_lits[t], unused_lits[t + 1]) {
+                        cnf.add_binary(!ut, ut1);
+                    }
+                    for &(c1, l1) in &slot_lits[t] {
+                        for &(c2, l2) in &slot_lits[t + 1] {
+                            if c1 == c2 {
+                                cnf.add_binary(!l1, !l2);
+                            } else if c1.disjoint(c2) && (c1.i, c1.j) > (c2.i, c2.j) {
+                                cnf.add_binary(!l1, !l2);
+                            }
+                        }
+                    }
+                }
+
+                segments.push(EncodedSegment::Slots {
+                    slot_lits,
+                    unused_lits,
+                    wire_unused,
+                });
+            }
+            MidSegment::MutableLayers { num_layers, .. } => {
+                let mut layer_lits: Vec<Vec<(Comparator, Lit)>> = Vec::with_capacity(*num_layers);
+                let mut unused: Vec<Vec<Lit>> = Vec::with_capacity(*num_layers);
+
+                for l in 0..*num_layers {
+                    let mut u_layer = vec![Lit::pos(0); m];
+                    for (local_idx, &w) in win.active_wires.iter().enumerate() {
+                        let wi = w as usize;
+                        let mw = n - 1 - wi;
+                        if win.self_dual
+                            && mw < wi
+                            && let Some(mlocal) = wire_to_local[mw]
+                        {
+                            u_layer[local_idx] = u_layer[mlocal];
+                        } else {
+                            let ulit = cnf.new_var();
+                            u_layer[local_idx] = ulit;
+                            // For odd n in self-dual mode, center wire cannot pair in parallel -> always idle.
+                            if win.self_dual && n % 2 == 1 && wi == n / 2 {
+                                cnf.add_unit(ulit);
+                            } else {
+                                layer_active_u_lits.push(!ulit);
+                            }
+                        }
+                    }
+
+                    let mut choices = Vec::with_capacity(pair_info.len());
+                    let mut canonical_lit: std::collections::HashMap<Comparator, Lit> =
+                        std::collections::HashMap::new();
+                    for &(c, fires_entry) in pair_info {
+                        let mc = mirror_comparator(n, c);
+                        // Under self-dual mode, odd-n center wire cannot participate in any layer.
+                        if win.self_dual && n % 2 == 1 && (c.i as usize == n / 2 || c.j as usize == n / 2) {
+                            continue;
+                        }
+                        let is_dead_entry = if win.self_dual {
+                            !fires_entry && !pair_fires_map[mc.i as usize][mc.j as usize]
+                        } else {
+                            !fires_entry
+                        };
+                        if is_first_seg && l == 0 && is_dead_entry {
+                            continue;
+                        }
+                        let dup_prefix = win.prefix_last_on_wire[c.i as usize] == Some(c)
+                            && win.prefix_last_on_wire[c.j as usize] == Some(c);
+                        let dup_prefix_m = win.prefix_last_on_wire[mc.i as usize] == Some(mc)
+                            && win.prefix_last_on_wire[mc.j as usize] == Some(mc);
+                        if is_first_seg
+                            && l == 0
+                            && (if win.self_dual {
+                                dup_prefix && dup_prefix_m
+                            } else {
+                                dup_prefix
+                            })
+                        {
+                            continue;
+                        }
+                        let dup_suffix = win.suffix_first_on_wire[c.i as usize] == Some(c)
+                            && win.suffix_first_on_wire[c.j as usize] == Some(c);
+                        let dup_suffix_m = win.suffix_first_on_wire[mc.i as usize] == Some(mc)
+                            && win.suffix_first_on_wire[mc.j as usize] == Some(mc);
+                        if is_last_seg
+                            && l + 1 == *num_layers
+                            && (if win.self_dual {
+                                dup_suffix && dup_suffix_m
+                            } else {
+                                dup_suffix
+                            })
+                        {
+                            continue;
+                        }
+                        let lit = if win.self_dual {
+                            let canon = if (mc.i, mc.j) < (c.i, c.j) { mc } else { c };
+                            if let Some(&existing) = canonical_lit.get(&canon) {
+                                existing
+                            } else {
+                                let nl = cnf.new_var();
+                                canonical_lit.insert(canon, nl);
+                                all_gate_lits.push(nl);
+                                nl
+                            }
+                        } else {
+                            let nl = cnf.new_var();
+                            all_gate_lits.push(nl);
+                            nl
+                        };
+                        choices.push((c, lit));
+                    }
+
+                    // Exactly-one per active wire in layer l (only canonical half when self-dual).
+                    for (local_idx, &w) in win.active_wires.iter().enumerate() {
+                        let wi = w as usize;
+                        let mw = n - 1 - wi;
+                        if win.self_dual && mw < wi && wire_to_local[mw].is_some() {
+                            continue;
+                        }
+                        if win.self_dual && n % 2 == 1 && wi == n / 2 {
+                            continue;
+                        }
+                        let mut incident = Vec::with_capacity(m);
+                        incident.push(u_layer[local_idx]);
+                        for &(c, lit) in &choices {
+                            if c.i == w || c.j == w {
+                                incident.push(lit);
+                            }
+                        }
+                        encode_exactly_one(cnf, &incident);
+                    }
+
+                    layer_lits.push(choices);
+                    unused.push(u_layer);
+                }
+
+                // Consecutive duplicate forbidding + ASAP-push canonicalization.
+                for l in 0..num_layers.saturating_sub(1) {
+                    for &(c1, l1) in &layer_lits[l] {
+                        for &(c2, l2) in &layer_lits[l + 1] {
+                            if c1 == c2 {
+                                if l1 != l2 {
+                                    cnf.add_binary(!l1, !l2);
+                                } else {
+                                    cnf.add_unit(!l1);
+                                }
+                            }
+                        }
+                    }
+                    for &(c2, l2) in &layer_lits[l + 1] {
+                        if let (Some(li), Some(lj)) = (
+                            wire_to_local[c2.i as usize],
+                            wire_to_local[c2.j as usize],
+                        ) {
+                            cnf.add_ternary(!unused[l][li], !unused[l][lj], !l2);
+                        }
+                    }
+                }
+
+                segments.push(EncodedSegment::Layers { layer_lits, unused });
+            }
+        }
+    }
+
+    // Global exact size cap:
+    // - Pure Layer form: compact Sinz on active-wire literals (!u) -> 4.75x..19x smaller & faster BCP!
+    // - Multi-run Slot fallback: Sinz on gate literals.
+    if win.use_layer_form && !multiple_mutable && !layer_active_u_lits.is_empty() {
+        let bound = if win.self_dual {
+            win.target_k
+        } else {
+            win.target_k.saturating_mul(2)
+        };
+        if bound < layer_active_u_lits.len() {
+            encode_at_most_k_sinz(cnf, &layer_active_u_lits, bound);
+        }
+    } else if (win.use_layer_form || multiple_mutable) && win.target_k < all_gate_lits.len() {
+        if win.use_layer_form && !layer_active_u_lits.is_empty() {
+            let bound = if win.self_dual {
+                win.target_k
+            } else {
+                win.target_k.saturating_mul(2)
+            };
+            if bound < layer_active_u_lits.len() {
+                encode_at_most_k_sinz(cnf, &layer_active_u_lits, bound);
+            }
+        } else {
+            encode_at_most_k_sinz(cnf, &all_gate_lits, win.target_k);
+        }
+    }
+
+    // In NeutralJump mode, forbid the exact original comparator sequence (if representable).
+    if matches!(cfg.mode, LnsMode::NeutralJump) {
+        add_original_window_blocking_clause(cnf, win, &segments);
+    }
+
+    WindowTopology {
+        n,
+        active_wires: win.active_wires.clone(),
+        wire_to_local,
+        segments,
+        all_gate_lits,
+    }
+}
+
+fn add_original_window_blocking_clause(
+    cnf: &mut CnfBuilder,
+    win: &ExtractedWindow,
+    segments: &[EncodedSegment],
+) {
+    // Block the exact original comparator sequence in slot form, or exact original
+    // comparator set across layers in layer form.
+    let mut must_not_all: Vec<Lit> = Vec::new();
+    let mut orig_cursor = 0usize;
+    for seg in segments {
+        match seg {
+            EncodedSegment::Slots { slot_lits, .. } => {
+                // Only block sequence if every original comparator is available in the corresponding slot.
+                for choices in slot_lits {
+                    if let Some(&orig_c) = win.orig_mid_flat.get(orig_cursor) {
+                        orig_cursor += 1;
+                        if let Some(&(_, lit)) = choices.iter().find(|&&(c, _)| c == orig_c) {
+                            must_not_all.push(!lit);
+                        } else {
+                            return;
+                        }
+                    }
+                }
+            }
+            EncodedSegment::Layers { layer_lits, .. } => {
+                // Block the exact original multiset appearing in the same layers.
+                let orig_layers = compute_layers(win.n, &win.orig_mid_flat);
+                if orig_layers.len() != layer_lits.len() {
+                    return;
+                }
+                for (l, choices) in layer_lits.iter().enumerate() {
+                    for &orig_c in &orig_layers[l] {
+                        if let Some(&(_, lit)) = choices.iter().find(|&&(c, _)| c == orig_c) {
+                            must_not_all.push(!lit);
+                        } else {
+                            return;
+                        }
+                    }
+                }
+            }
+            EncodedSegment::Fixed(_) => {}
+        }
+    }
+    if !must_not_all.is_empty() {
+        cnf.add_clause(&must_not_all);
+    }
+}
+
+/// Encodes one CEGAR test vector `x in O(P)` through `M' o S` with exact suffix equivalence!
+fn encode_window_vector(
+    cnf: &mut CnfBuilder,
+    topo: &WindowTopology,
+    suffix: &[Comparator],
+    x: u32,
+) {
+    let n = topo.n;
+    let weight = x.count_ones() as usize;
+    let mut wires: Vec<Signal> = (0..n)
+        .map(|i| Signal::Const(((x >> i) & 1) != 0))
+        .collect();
+
+    for seg in &topo.segments {
+        match seg {
+            EncodedSegment::Fixed(c) => {
+                let i = c.i as usize;
+                let j = c.j as usize;
+                let (lo, hi) = encode_comparator_fixed_signal(cnf, wires[i], wires[j]);
+                wires[i] = lo;
+                wires[j] = hi;
+            }
+            EncodedSegment::Slots {
+                slot_lits,
+                unused_lits: _,
+                wire_unused,
+            } => {
+                for (t, choices) in slot_lits.iter().enumerate() {
+                    let mut next_wires = wires.clone();
+                    let mut touched = vec![false; n];
+                    for &(c, _) in choices {
+                        touched[c.i as usize] = true;
+                        touched[c.j as usize] = true;
+                    }
+                    // Fresh output variable only for active wires that can actually be touched.
+                    for &w in &topo.active_wires {
+                        let wi = w as usize;
+                        if touched[wi] {
+                            next_wires[wi] = Signal::Var(cnf.new_var());
+                        }
+                    }
+
+                    // O(m) passthrough: if no gate in slot `t` touches `w`, `wire_unused[t][local]` is true.
+                    for (local_idx, &w) in topo.active_wires.iter().enumerate() {
+                        let wi = w as usize;
+                        if let Signal::Var(out_w) = next_wires[wi] {
+                            encode_passthrough_guarded_signal(
+                                cnf,
+                                wire_unused[t][local_idx],
+                                wires[wi],
+                                out_w,
+                            );
+                        }
+                    }
+
+                    // Guarded min/max only on the two endpoints of each comparator choice.
+                    for &(c, gl) in choices {
+                        let ci = c.i as usize;
+                        let cj = c.j as usize;
+                        if let (Signal::Var(oi), Signal::Var(oj)) = (next_wires[ci], next_wires[cj])
+                        {
+                            encode_comparator_guarded_signal(
+                                cnf, gl, wires[ci], wires[cj], oi, oj,
+                            );
+                        }
+                    }
+
+                    wires = next_wires;
+                }
+            }
+            EncodedSegment::Layers { layer_lits, unused } => {
+                for (l, choices) in layer_lits.iter().enumerate() {
+                    let mut next_wires = wires.clone();
+                    for &w in &topo.active_wires {
+                        next_wires[w as usize] = Signal::Var(cnf.new_var());
+                    }
+
+                    // Unused wire passthrough.
+                    for &w in &topo.active_wires {
+                        let wi = w as usize;
+                        let local = topo.wire_to_local[wi].expect("active wire mapped");
+                        if let Signal::Var(out_w) = next_wires[wi] {
+                            encode_passthrough_guarded_signal(cnf, unused[l][local], wires[wi], out_w);
+                        }
+                    }
+
+                    // Guarded comparators.
+                    for &(c, gl) in choices {
+                        let ci = c.i as usize;
+                        let cj = c.j as usize;
+                        if let (Signal::Var(oi), Signal::Var(oj)) = (next_wires[ci], next_wires[cj])
+                        {
+                            encode_comparator_guarded_signal(
+                                cnf, gl, wires[ci], wires[cj], oi, oj,
+                            );
+                        }
+                    }
+
+                    wires = next_wires;
+                }
+            }
+        }
+    }
+
+    // Crucial optimization: chain fixed suffix S unconditionally with constant folding!
+    encode_fixed_suffix_and_assert_sorted(cnf, &mut wires, suffix, weight);
+}
+
+/// Runs Exact Window SAT-LNS on a single window geometry of `net`.
+pub fn optimize_window(net: &Network, geom: &WindowGeometry, cfg: &LnsConfig) -> LnsResult {
+    optimize_window_with_options(net, geom, cfg, 0, false)
+}
+
+/// Runs Exact Window SAT-LNS allowing up to `extra_layers` additional parallel layers
+/// inside `M'` when using `Layer` encoding (e.g., trading `+1` local depth for `-1` comparator
+/// while still respecting `cfg.max_depth_limit`).
+pub fn optimize_window_with_extra_layers(
+    net: &Network,
+    geom: &WindowGeometry,
+    cfg: &LnsConfig,
+    extra_layers: usize,
+) -> LnsResult {
+    optimize_window_with_options(net, geom, cfg, extra_layers, false)
+}
+
+/// Runs Exact Window SAT-LNS with optional `extra_layers` and `self_dual` symmetry
+/// (aliases `g(l, i, j)` with `g(l, n-1-j, n-1-i)`, uses compact orbit Sinz counter,
+/// and injects dual counterexamples `(v, dual(v))` whenever `dual(v) in O(P)`).
+pub fn optimize_window_with_options(
+    net: &Network,
+    geom: &WindowGeometry,
+    cfg: &LnsConfig,
+    extra_layers: usize,
+    self_dual: bool,
+) -> LnsResult {
+    let start = Instant::now();
+    let mut telemetry = SatTelemetry::default();
+    let old_size = net.size();
+    let old_depth = net.depth();
+
+    let Some(win) = extract_window(net, geom, cfg, extra_layers, self_dual) else {
+        return LnsResult {
+            status: LnsStatus::Skipped,
+            network: None,
+            old_size,
+            new_size: old_size,
+            old_depth,
+            new_depth: old_depth,
+            window_k: 0,
+            active_wires: 0,
+            op_size: 0,
+            failing_ps_count: 0,
+            final_test_count: 0,
+            telemetry,
+        };
+    };
+
+    if win.n > MAX_BITSET_N {
+        return LnsResult {
+            status: LnsStatus::Skipped,
+            network: None,
+            old_size,
+            new_size: old_size,
+            old_depth,
+            new_depth: old_depth,
+            window_k: win.window_k,
+            active_wires: win.active_wires.len(),
+            op_size: 0,
+            failing_ps_count: 0,
+            final_test_count: 0,
+            telemetry,
+        };
+    }
+
+    // Compute exact O(P) and surviving vectors entering M that `P o S` fails on (dropping M!).
+    let op_bitset = output_bitset_of_comparators(win.n, &win.prefix);
+    let op_size = op_bitset.len();
+
+    // Build suffix with fixed gates preserved (used for quick failing_ps seed check).
+    let mut fixed_mid_and_suffix = Vec::new();
+    for seg in &win.segments {
+        if let MidSegment::FixedGate(c) = seg {
+            fixed_mid_and_suffix.push(*c);
+        }
+    }
+    fixed_mid_and_suffix.extend_from_slice(&win.suffix);
+
+    let mut op_unsorted: Vec<u32> = Vec::new();
+    let mut failing_ps: Vec<u32> = Vec::new();
+    for (word_idx, &word) in op_bitset.bits.iter().enumerate() {
+        let mut w = word;
+        let base = (word_idx as u32) << 6;
+        while w != 0 {
+            let bit = w.trailing_zeros();
+            let v = base | bit;
+            if !is_sorted_bits(v as u64, win.n) {
+                op_unsorted.push(v);
+                if !suffix_is_sorted(win.n, &fixed_mid_and_suffix, v) {
+                    failing_ps.push(v);
+                }
+            }
+            w &= w - 1;
+        }
+    }
+    let failing_ps_count = failing_ps.len();
+
+    // Analyze constant wires and dead-on-entry pairs over O(P).
+    let (_const_wires, pair_info) = analyze_entry_set(win.n, &op_unsorted, &win.active_wires);
+
+    // Quick win: if `P o (fixed gates) o S` is already valid (all of M was redundant!), return immediately!
+    if failing_ps.is_empty() && !matches!(cfg.mode, LnsMode::NeutralJump) {
+        let mut full = win.prefix.clone();
+        full.extend_from_slice(&fixed_mid_and_suffix);
+        let ver = verify_exhaustive_swar_comparators(win.n, &full);
+        if ver.valid {
+            let (candidate, _pruned) = Network::new(win.n, full).prune_redundant();
+            let new_size = candidate.size();
+            let new_depth = candidate.depth();
+            let depth_ok = cfg.max_depth_limit.is_none_or(|dl| new_depth <= dl);
+            if depth_ok
+                && (new_size < old_size || (new_size == old_size && new_depth < old_depth))
+            {
+                return LnsResult {
+                    status: LnsStatus::Improved,
+                    network: Some(candidate),
+                    old_size,
+                    new_size,
+                    old_depth,
+                    new_depth,
+                    window_k: win.window_k,
+                    active_wires: win.active_wires.len(),
+                    op_size,
+                    failing_ps_count,
+                    final_test_count: 0,
+                    telemetry,
+                };
+            }
+        }
+    }
+
+    let mut solver_cfg = SolverConfig::default();
+    solver_cfg.seed = cfg.seed;
+    solver_cfg.enable_sym_break = false;
+    let mut cnf = CnfBuilder::with_incremental_solver(solver_cfg);
+
+    let topo = build_window_topology(&mut cnf, &win, cfg, &pair_info);
+
+    // Seed initial hard vectors: prioritize vectors in O(P) that `P o S` fails on!
+    let mut tested_set: HashSet<u32> = HashSet::new();
+    let seed_pool = if !failing_ps.is_empty() {
+        &failing_ps
+    } else {
+        &op_unsorted
+    };
+    let initial_seeds = select_diverse_vectors(
+        win.n,
+        seed_pool,
+        &tested_set,
+        cfg.initial_seeds,
+        Some(&fixed_mid_and_suffix),
+        cfg.seed,
+    );
+    for v in initial_seeds {
+        if tested_set.insert(v) {
+            encode_window_vector(&mut cnf, &topo, &win.suffix, v);
+        }
+        if win.self_dual {
+            let dv = dual_vector(win.n, v);
+            if op_bitset.contains(dv) && !is_sorted_bits(dv as u64, win.n) && tested_set.insert(dv) {
+                encode_window_vector(&mut cnf, &topo, &win.suffix, dv);
+            }
+        }
+    }
+
+    let mut final_status = LnsStatus::Timeout;
+    let mut found_net: Option<Network> = None;
+    let mut escalate_only = false;
+
+    for round in 0..cfg.max_cegar_rounds {
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if elapsed_ms >= cfg.window_timeout_ms as f64 {
+            final_status = LnsStatus::Timeout;
+            break;
+        }
+        let rem_ms = (cfg.window_timeout_ms as f64 - elapsed_ms).max(1.0) as u64;
+        telemetry.cegar_rounds = round + 1;
+
+        let (status, model) = if !escalate_only {
+            let budget = SolveBudget {
+                timeout_ms: Some(cfg.round_timeout_ms.min(rem_ms)),
+                ..SolveBudget::default()
+            };
+            let (st, m, stats, ms) = cnf
+                .solve_incremental(&[], budget)
+                .expect("live incremental solver attached");
+            telemetry.record_solver_stats(&stats, ms, st);
+
+            if st == SolveStatus::Interrupted && cfg.portfolio_threads > 1 {
+                telemetry.escalated_to_portfolio = true;
+                escalate_only = true;
+                let p_budget = SolveBudget {
+                    timeout_ms: Some(cfg.portfolio_timeout_ms.min(rem_ms)),
+                    ..SolveBudget::default()
+                };
+                let (pst, pm, pstats, pms) = cnf.solve_portfolio(
+                    cfg.portfolio_threads,
+                    cfg.portfolio_pin,
+                    cfg.use_sym_break,
+                    cfg.seed.wrapping_add(round as u64),
+                    p_budget,
+                );
+                telemetry.record_solver_stats(&pstats, pms, pst);
+                (pst, pm)
+            } else {
+                (st, m)
+            }
+        } else {
+            let p_budget = SolveBudget {
+                timeout_ms: Some(cfg.portfolio_timeout_ms.min(rem_ms)),
+                ..SolveBudget::default()
+            };
+            let (pst, pm, pstats, pms) = cnf.solve_portfolio(
+                cfg.portfolio_threads,
+                cfg.portfolio_pin,
+                cfg.use_sym_break,
+                cfg.seed.wrapping_add(round as u64),
+                p_budget,
+            );
+            telemetry.record_solver_stats(&pstats, pms, pst);
+            (pst, pm)
+        };
+
+        match status {
+            SolveStatus::Unsat => {
+                final_status = LnsStatus::Unsat;
+                break;
+            }
+            SolveStatus::Interrupted => {
+                final_status = LnsStatus::Timeout;
+                break;
+            }
+            SolveStatus::Sat => {
+                let m = model.expect("SAT must produce model");
+                let mid = topo.decode(&m);
+                let mut full = Vec::with_capacity(win.prefix.len() + mid.len() + win.suffix.len());
+                full.extend_from_slice(&win.prefix);
+                full.extend_from_slice(&mid);
+                full.extend_from_slice(&win.suffix);
+
+                // Exhaustive 2^N ground-truth verification!
+                let ver = verify_exhaustive_swar_comparators(win.n, &full);
+                if ver.valid {
+                    let (candidate, _pruned) = Network::new(win.n, full).prune_redundant();
+                    let new_size = candidate.size();
+                    let new_depth = candidate.depth();
+                    let depth_ok = cfg.max_depth_limit.is_none_or(|dl| new_depth <= dl);
+                    if depth_ok {
+                        match cfg.mode {
+                            LnsMode::ReduceSize { .. } => {
+                                if new_size < old_size {
+                                    found_net = Some(candidate);
+                                    final_status = LnsStatus::Improved;
+                                    break;
+                                }
+                            }
+                            LnsMode::ReduceDepth { .. } => {
+                                if new_depth < old_depth
+                                    || (new_depth <= old_depth && new_size < old_size)
+                                {
+                                    found_net = Some(candidate);
+                                    final_status = LnsStatus::Improved;
+                                    break;
+                                }
+                            }
+                            LnsMode::NeutralJump => {
+                                if new_size < old_size {
+                                    found_net = Some(candidate);
+                                    final_status = LnsStatus::Improved;
+                                    break;
+                                }
+                                if new_size == old_size
+                                    && candidate.canonical_fingerprint()
+                                        != net.canonical_fingerprint()
+                                {
+                                    found_net = Some(candidate);
+                                    final_status = LnsStatus::Neutral;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // Candidate violated depth cap or was identical: block and continue.
+                    cnf.add_clause(&topo.blocking_clause(&m));
+                    continue;
+                }
+
+                // Collect diverse failing inputs x*, map through prefix P to get P(x*) in O(P)!
+                let sample_cap = (cfg.batch_size * 8).max(128);
+                let raw_fail = collect_failing_inputs_diverse(win.n, &full, sample_cap);
+                let mut mid_plus_suffix = Vec::with_capacity(mid.len() + win.suffix.len());
+                mid_plus_suffix.extend_from_slice(&mid);
+                mid_plus_suffix.extend_from_slice(&win.suffix);
+
+                let mut mapped_fail: Vec<u32> = Vec::with_capacity(raw_fail.len());
+                for x in raw_fail {
+                    let px = propagate_fixed_u32(&win.prefix, x);
+                    if !tested_set.contains(&px) {
+                        mapped_fail.push(px);
+                    }
+                }
+
+                let batch = select_diverse_vectors(
+                    win.n,
+                    &mapped_fail,
+                    &tested_set,
+                    cfg.batch_size,
+                    Some(&mid_plus_suffix),
+                    cfg.seed.wrapping_add(round as u64 * 31),
+                );
+                if batch.is_empty() {
+                    if let Some(x0) = ver.first_counterexample {
+                        let px = propagate_fixed_u32(&win.prefix, x0);
+                        if tested_set.insert(px) {
+                            encode_window_vector(&mut cnf, &topo, &win.suffix, px);
+                        } else {
+                            // Unreachable for a sound encoding; prevent infinite loop.
+                            cnf.add_clause(&topo.blocking_clause(&m));
+                        }
+                    }
+                } else {
+                    for px in batch {
+                        if tested_set.insert(px) {
+                            encode_window_vector(&mut cnf, &topo, &win.suffix, px);
+                        }
+                        if win.self_dual {
+                            let dpx = dual_vector(win.n, px);
+                            if op_bitset.contains(dpx)
+                                && !is_sorted_bits(dpx as u64, win.n)
+                                && tested_set.insert(dpx)
+                            {
+                                encode_window_vector(&mut cnf, &topo, &win.suffix, dpx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    telemetry.vars = cnf.num_vars();
+    telemetry.clauses = cnf.num_clauses();
+
+    let (new_size, new_depth) = if let Some(ref cand) = found_net {
+        (cand.size(), cand.depth())
+    } else {
+        (old_size, old_depth)
+    };
+
+    LnsResult {
+        status: final_status,
+        network: found_net,
+        old_size,
+        new_size,
+        old_depth,
+        new_depth,
+        window_k: win.window_k,
+        active_wires: win.active_wires.len(),
+        op_size,
+        failing_ps_count,
+        final_test_count: tested_set.len(),
+        telemetry,
+    }
+}
+
+/// Generates overlapping comparator-slice windows with stride `len / 2` (min 1).
+pub fn generate_comparator_windows(net: &Network, len: usize, stride: usize) -> Vec<WindowGeometry> {
+    let total = net.size();
+    if len == 0 || total == 0 {
+        return Vec::new();
+    }
+    let step = stride.max(1);
+    let mut windows = Vec::new();
+    let mut start = 0usize;
+    while start + len <= total {
+        windows.push(WindowGeometry::ComparatorSlice { start, len });
+        start += step;
+    }
+    if total > len && (start - step + len) < total {
+        windows.push(WindowGeometry::ComparatorSlice {
+            start: total - len,
+            len,
+        });
+    }
+    windows
+}
+
+/// Generates overlapping parallel layer-slice windows `[start_layer..start_layer+num_layers]`.
+pub fn generate_layer_windows(net: &Network, num_layers: usize) -> Vec<WindowGeometry> {
+    let depth = net.depth();
+    if num_layers == 0 || depth == 0 {
+        return Vec::new();
+    }
+    let mut windows = Vec::new();
+    let mut start_layer = 0usize;
+    while start_layer + num_layers <= depth {
+        windows.push(WindowGeometry::LayerSlice {
+            start_layer,
+            num_layers,
+        });
+        start_layer += 1;
+    }
+    windows
+}
+
+/// Generates localized contiguous active-wire band windows `[lo..lo+band_wires]` over `[start_layer..end_layer]`.
+pub fn generate_wire_subset_windows(
+    net: &Network,
+    band_wires: usize,
+    layer_span: usize,
+) -> Vec<WindowGeometry> {
+    let n = net.n;
+    let depth = net.depth();
+    let bw = band_wires.min(n);
+    if bw < 2 || layer_span == 0 || depth == 0 {
+        return Vec::new();
+    }
+    let mut windows = Vec::new();
+    let layer_step = (layer_span / 2).max(1);
+    let wire_step = (bw / 2).max(1);
+
+    let mut sl = 0usize;
+    while sl < depth {
+        let el = (sl + layer_span).min(depth);
+        let mut lo = 0usize;
+        while lo + bw <= n {
+            let wires: Vec<u8> = (lo..(lo + bw)).map(|i| i as u8).collect();
+            windows.push(WindowGeometry::WireSubset {
+                start_layer: sl,
+                end_layer: el,
+                wires,
+            });
+            lo += wire_step;
+        }
+        if el == depth {
+            break;
+        }
+        sl += layer_step;
+    }
+    windows
+}
+
+/// Convenience helper: sweeps a list of geometries over `net`, returning the first improvement
+/// (or best neutral jump if `stop_on_neutral` is true) plus aggregate telemetry.
+pub fn sweep_windows(
+    net: &Network,
+    windows: &[WindowGeometry],
+    cfg: &LnsConfig,
+) -> (LnsStatus, Option<Network>, Vec<LnsResult>) {
+    let mut results = Vec::with_capacity(windows.len());
+    for (idx, geom) in windows.iter().enumerate() {
+        let mut wcfg = cfg.clone();
+        wcfg.seed = cfg.seed.wrapping_add(idx as u64 * 0x9E37_79B9);
+        let res = optimize_window(net, geom, &wcfg);
+        let st = res.status;
+        let improved_net = res.network.clone();
+        results.push(res);
+        if st == LnsStatus::Improved || st == LnsStatus::Neutral {
+            return (st, improved_net, results);
+        }
+    }
+    let any_timeout = results.iter().any(|r| r.status == LnsStatus::Timeout);
+    let status = if any_timeout {
+        LnsStatus::Timeout
+    } else {
+        LnsStatus::Unsat
+    };
+    (status, None, results)
+}
+
+/// Re-exports original window depth helper for callers inspecting `ExtractedWindow`.
+pub fn window_orig_depth(n: usize, comps: &[Comparator]) -> usize {
+    compute_depth(n, comps)
+}

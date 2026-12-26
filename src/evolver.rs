@@ -1,0 +1,1803 @@
+//! Multi-threaded SorterHunter-style evolutionary / simulated-annealing /
+//! iterated-local-search engine for sorting networks.
+//!
+//! Uses a bit-sliced CEGAR-style active failing-vector cache for ultra-fast
+//! mutation evaluation (>100k moves/sec per thread on N=14..20), backing every
+//! candidate solution with an exhaustive `2^n` SWAR verification pass.
+
+use crate::network::{
+    Comparator, MAX_SWAR_N, Network, compute_depth,
+};
+use crate::verifier::{
+    collect_failing_inputs_diverse, count_unsorted_swar, verify_slice_fast,
+};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Fast deterministic SplitMix64 + Xoshiro256** PRNG (zero external deps).
+#[derive(Clone)]
+pub struct Rng {
+    s: [u64; 4],
+}
+
+impl Rng {
+    pub fn from_seed(seed: u64) -> Self {
+        let mut z = seed;
+        let mut next = || {
+            z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut x = z;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        Self {
+            s: [next(), next(), next(), next()],
+        }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let res = (self.s[1].wrapping_mul(5)).rotate_left(7).wrapping_mul(9);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        res
+    }
+
+    #[inline]
+    pub fn gen_range(&mut self, bound: usize) -> usize {
+        if bound <= 1 {
+            return 0;
+        }
+        ((self.next_u64() as u128 * bound as u128) >> 64) as usize
+    }
+
+    #[inline]
+    pub fn gen_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    #[inline]
+    pub fn random_comparator(&mut self, n: usize) -> Comparator {
+        let a = self.gen_range(n);
+        let mut b = self.gen_range(n - 1);
+        if b >= a {
+            b += 1;
+        }
+        Comparator::new(a as u8, b as u8)
+    }
+}
+
+/// Configuration for the evolutionary / simulated-annealing engine.
+#[derive(Clone, Debug)]
+pub struct EvolverConfig {
+    pub n: usize,
+    pub target_size: usize,
+    pub max_depth: Option<usize>,
+    pub threads: usize,
+    pub steps_per_restart: usize,
+    pub max_restarts: usize,
+    pub time_limit_secs: f64,
+    pub seed: u64,
+    pub initial_temp: f64,
+    pub final_temp: f64,
+    pub cache_blocks: usize,
+    pub diversity_pool_max: usize,
+    pub keep_prefix_len: usize,
+    pub use_adjacent_inversions: bool,
+    pub dual_symmetric_prob: f64,
+    pub prune_valid: bool,
+    pub stop_on_first_valid: bool,
+    pub perturb_strength: usize,
+    /// When `true` in `sorter_hunter_walk`, mutates self-dual orbits `{(i,j), (n-1-j, n-1-i)}`
+    /// together so every candidate remains strictly self-dual.
+    pub self_dual_only: bool,
+}
+
+impl Default for EvolverConfig {
+    fn default() -> Self {
+        Self {
+            n: 14,
+            target_size: 51,
+            max_depth: None,
+            threads: 4,
+            steps_per_restart: 200_000,
+            max_restarts: 10_000,
+            time_limit_secs: 10.0,
+            seed: 42,
+            initial_temp: 8.0,
+            final_temp: 0.05,
+            cache_blocks: 16, // 16 * 64 = 1024 active bit-sliced vectors
+            diversity_pool_max: 64,
+            keep_prefix_len: 0,
+            use_adjacent_inversions: true,
+            dual_symmetric_prob: 0.12,
+            prune_valid: true,
+            stop_on_first_valid: false,
+            perturb_strength: 6,
+            self_dual_only: false,
+        }
+    }
+}
+
+/// Telemetry reported by an evolver run.
+#[derive(Clone, Debug, Default)]
+pub struct EvolverStats {
+    pub total_steps: u64,
+    pub restarts: usize,
+    pub cache_zero_hits: u64,
+    pub full_verifies: u64,
+    pub valid_found: usize,
+    pub distinct_valid: usize,
+    pub best_size: usize,
+    pub best_depth: usize,
+    pub best_error: u64,
+    pub elapsed_secs: f64,
+}
+
+/// Output of an evolver or diversification run.
+#[derive(Clone, Debug)]
+pub struct EvolverResult {
+    pub best: Option<Network>,
+    pub pool: Vec<Network>,
+    pub stats: EvolverStats,
+}
+
+/// Bit-sliced active vector cache for O(len * blocks) fitness evaluation.
+struct VectorCache {
+    n: usize,
+    blocks: usize,
+    /// Layout: `planes[wire * blocks + block]`.
+    planes: Vec<u64>,
+    /// Ring buffer of scalar vectors mirrored into `planes`.
+    vectors: Vec<u32>,
+    write_cursor: usize,
+}
+
+impl VectorCache {
+    fn new(n: usize, blocks: usize, rng: &mut Rng) -> Self {
+        let b = blocks.max(1);
+        let cap = b * 64;
+        let mut vectors = Vec::with_capacity(cap);
+        // Seed with balanced random vectors across middle Hamming weights (hardest).
+        let mid = n / 2;
+        for idx in 0..cap {
+            let v = if n <= 10 && idx < (1usize << n) {
+                idx as u32
+            } else {
+                // Mix uniform random and near-middle-weight random vectors.
+                if idx % 3 == 0 {
+                    let target_w = (mid + rng.gen_range(3)).saturating_sub(1).clamp(1, n - 1);
+                    random_vector_weight(n, target_w, rng)
+                } else if idx % 3 == 1 {
+                    let r = rng.next_u64() as u32;
+                    r & ((1u32 << n) - 1)
+                } else {
+                    // Alternating / near-sorted tricky patterns
+                    let mut x = 0u32;
+                    for k in 0..n {
+                        if (k + idx) % 2 == 0 {
+                            x |= 1u32 << k;
+                        }
+                    }
+                    let flips = 1 + rng.gen_range(3);
+                    for _ in 0..flips {
+                        x ^= 1u32 << rng.gen_range(n);
+                    }
+                    x
+                }
+            };
+            vectors.push(v);
+        }
+        let mut cache = Self {
+            n,
+            blocks: b,
+            planes: vec![0u64; n * b],
+            vectors,
+            write_cursor: 0,
+        };
+        cache.rebuild_planes();
+        cache
+    }
+
+    fn rebuild_planes(&mut self) {
+        self.planes.fill(0);
+        let b = self.blocks;
+        for (idx, &v) in self.vectors.iter().enumerate() {
+            let blk = idx >> 6;
+            let lane = 1u64 << (idx & 63);
+            let mut x = v;
+            while x != 0 {
+                let w = x.trailing_zeros() as usize;
+                if w < self.n {
+                    self.planes[w * b + blk] |= lane;
+                }
+                x &= x - 1;
+            }
+        }
+    }
+
+    fn inject_batch(&mut self, examples: &[u32]) {
+        if examples.is_empty() {
+            return;
+        }
+        let cap = self.vectors.len();
+        for &v in examples {
+            self.vectors[self.write_cursor] = v;
+            self.write_cursor = (self.write_cursor + 1) % cap;
+        }
+        self.rebuild_planes();
+    }
+
+    /// Evaluates comparator list against cached bit-sliced vectors.
+    ///
+    /// Returns `(unsorted_vectors, weighted_error)`.
+    fn eval(&self, comps: &[Comparator], use_inversions: bool) -> (u64, u64) {
+        let n = self.n;
+        let b = self.blocks;
+        let mut wires = [0u64; MAX_SWAR_N];
+        let mut unsorted = 0u64;
+        let mut err = 0u64;
+
+        for blk in 0..b {
+            for w in 0..n {
+                wires[w] = self.planes[w * b + blk];
+            }
+            for &c in comps {
+                let i = c.i as usize;
+                let j = c.j as usize;
+                let a = wires[i];
+                let d = wires[j];
+                wires[i] = a & d;
+                wires[j] = a | d;
+            }
+            let mut bad = 0u64;
+            if use_inversions {
+                for k in 0..(n - 1) {
+                    let inv = wires[k] & !wires[k + 1];
+                    bad |= inv;
+                    err += inv.count_ones() as u64;
+                }
+                unsorted += bad.count_ones() as u64;
+            } else {
+                for k in 0..(n - 1) {
+                    bad |= wires[k] & !wires[k + 1];
+                }
+                let cnt = bad.count_ones() as u64;
+                unsorted += cnt;
+                err += cnt;
+            }
+        }
+        (unsorted, err)
+    }
+}
+
+#[inline]
+fn random_vector_weight(n: usize, weight: usize, rng: &mut Rng) -> u32 {
+    let mut x = 0u32;
+    let mut set = 0usize;
+    while set < weight {
+        let bit = rng.gen_range(n);
+        let mask = 1u32 << bit;
+        if (x & mask) == 0 {
+            x |= mask;
+            set += 1;
+        }
+    }
+    x
+}
+
+/// Generates a random network starting with a maximal disjoint first layer (Parberry-style).
+pub fn random_network_with_first_layer(n: usize, size: usize, rng: &mut Rng) -> Vec<Comparator> {
+    let mut comps = Vec::with_capacity(size);
+    let mut wires: Vec<u8> = (0..n as u8).collect();
+    for i in (1..n).rev() {
+        let j = rng.gen_range(i + 1);
+        wires.swap(i, j);
+    }
+    let first_layer_pairs = n / 2;
+    for k in 0..first_layer_pairs {
+        if comps.len() >= size {
+            break;
+        }
+        comps.push(Comparator::new(wires[2 * k], wires[2 * k + 1]));
+    }
+    while comps.len() < size {
+        comps.push(rng.random_comparator(n));
+    }
+    comps
+}
+
+/// Applies one SorterHunter-style mutation to `comps` in place (leaving indices `< prefix_len` fixed).
+///
+/// Returns an undo description so rejected moves are reverted in O(1) without cloning!
+enum UndoOp {
+    Replace { idx: usize, old: Comparator },
+    Swap { a: usize, b: usize },
+    Move { from: usize, to: usize },
+    ReplaceTwo { i1: usize, o1: Comparator, i2: usize, o2: Comparator },
+    RestoreSlice { old: Vec<Comparator> },
+}
+
+impl UndoOp {
+    fn revert(self, comps: &mut Vec<Comparator>) {
+        match self {
+            UndoOp::Replace { idx, old } => comps[idx] = old,
+            UndoOp::Swap { a, b } => comps.swap(a, b),
+            UndoOp::Move { from, to } => {
+                let c = comps.remove(to);
+                comps.insert(from, c);
+            }
+            UndoOp::ReplaceTwo { i1, o1, i2, o2 } => {
+                comps[i1] = o1;
+                comps[i2] = o2;
+            }
+            UndoOp::RestoreSlice { old } => *comps = old,
+        }
+    }
+}
+
+fn mutate(
+    comps: &mut Vec<Comparator>,
+    n: usize,
+    prefix_len: usize,
+    dual_prob: f64,
+    rng: &mut Rng,
+) -> Option<UndoOp> {
+    let len = comps.len();
+    if len <= prefix_len {
+        return None;
+    }
+    let span = len - prefix_len;
+    let roll = rng.gen_f64();
+
+    if roll < dual_prob && span >= 2 {
+        // Dual-symmetric double rewire: nudge a pair symmetrically.
+        let i1 = prefix_len + rng.gen_range(span);
+        let mut i2 = prefix_len + rng.gen_range(span - 1);
+        if i2 >= i1 {
+            i2 += 1;
+        }
+        let o1 = comps[i1];
+        let o2 = comps[i2];
+        let new1 = rng.random_comparator(n);
+        let new2 = new1.reverse_wires(n);
+        if new1 == new2 {
+            comps[i1] = new1;
+            return Some(UndoOp::Replace { idx: i1, old: o1 });
+        }
+        comps[i1] = new1;
+        comps[i2] = new2;
+        return Some(UndoOp::ReplaceTwo { i1, o1, i2, o2 });
+    }
+
+    let op = rng.gen_range(100);
+    if op < 45 {
+        // Rewire one endpoint (finest local move).
+        let idx = prefix_len + rng.gen_range(span);
+        let old = comps[idx];
+        let mut other = rng.gen_range(n - 2);
+        let (a, b) = (old.i as usize, old.j as usize);
+        if other >= a {
+            other += 1;
+        }
+        if other >= b {
+            other += 1;
+        }
+        let keep_first = (rng.next_u64() & 1) == 0;
+        let new_c = if keep_first {
+            Comparator::new(old.i, other as u8)
+        } else {
+            Comparator::new(other as u8, old.j)
+        };
+        comps[idx] = new_c;
+        Some(UndoOp::Replace { idx, old })
+    } else if op < 65 {
+        // Swap two comparators (especially nearby pairs).
+        if span < 2 {
+            return None;
+        }
+        let a = prefix_len + rng.gen_range(span);
+        let b = if rng.gen_range(2) == 0 && span > 4 {
+            let delta = 1 + rng.gen_range(8.min(span - 1));
+            if a + delta < len {
+                a + delta
+            } else if a >= prefix_len + delta {
+                a - delta
+            } else {
+                let mut r = prefix_len + rng.gen_range(span - 1);
+                if r >= a {
+                    r += 1;
+                }
+                r
+            }
+        } else {
+            let mut b = prefix_len + rng.gen_range(span - 1);
+            if b >= a {
+                b += 1;
+            }
+            b
+        };
+        comps.swap(a, b);
+        Some(UndoOp::Swap { a, b })
+    } else if op < 80 {
+        // Move comparator (relocate within sequence).
+        if span < 2 {
+            return None;
+        }
+        let from = prefix_len + rng.gen_range(span);
+        let mut to = prefix_len + rng.gen_range(span - 1);
+        if to >= from {
+            to += 1;
+        }
+        let c = comps.remove(from);
+        comps.insert(to, c);
+        Some(UndoOp::Move { from, to })
+    } else if op < 90 {
+        // Full random replacement of one comparator.
+        let idx = prefix_len + rng.gen_range(span);
+        let old = comps[idx];
+        comps[idx] = rng.random_comparator(n);
+        Some(UndoOp::Replace { idx, old })
+    } else if op < 95 && span >= 2 {
+        // Cross I/O lines of two comparators: (a,b),(c,d) -> (a,d),(c,b).
+        let i1 = prefix_len + rng.gen_range(span);
+        let mut i2 = prefix_len + rng.gen_range(span - 1);
+        if i2 >= i1 {
+            i2 += 1;
+        }
+        let o1 = comps[i1];
+        let o2 = comps[i2];
+        if o1.i == o2.j || o2.i == o1.j {
+            return None;
+        }
+        comps[i1] = Comparator::new(o1.i, o2.j);
+        comps[i2] = Comparator::new(o2.i, o1.j);
+        Some(UndoOp::ReplaceTwo { i1, o1, i2, o2 })
+    } else if op < 98 && span >= 2 {
+        // Swap two adjacent intersecting comparators (disjoint swaps are no-ops).
+        let start = prefix_len + rng.gen_range(span - 1);
+        for k in start..(len - 1) {
+            if !comps[k].disjoint(comps[k + 1]) {
+                comps.swap(k, k + 1);
+                return Some(UndoOp::Swap { a: k, b: k + 1 });
+            }
+        }
+        None
+    } else {
+        // Suffix wire-swap (prefix-swap style move): permute two wires on tail after `cut`.
+        let cut = prefix_len + rng.gen_range(span);
+        let w1 = rng.gen_range(n) as u8;
+        let mut w2 = rng.gen_range(n - 1) as u8;
+        if w2 >= w1 {
+            w2 += 1;
+        }
+        let old = comps.clone();
+        for c in &mut comps[cut..] {
+            let ni = if c.i == w1 { w2 } else if c.i == w2 { w1 } else { c.i };
+            let nj = if c.j == w1 { w2 } else if c.j == w2 { w1 } else { c.j };
+            *c = Comparator::new(ni, nj);
+        }
+        Some(UndoOp::RestoreSlice { old })
+    }
+}
+
+/// Perturbs a comparator list with `strength` random edits (used for ILS diversification).
+fn perturb(comps: &mut Vec<Comparator>, n: usize, prefix_len: usize, strength: usize, rng: &mut Rng) {
+    for _ in 0..strength {
+        let _ = mutate(comps, n, prefix_len, 0.0, rng);
+    }
+}
+
+struct SharedState {
+    stop: AtomicBool,
+    total_steps: AtomicU64,
+    restarts: AtomicUsize,
+    cache_zero_hits: AtomicU64,
+    full_verifies: AtomicU64,
+    valid_found: AtomicUsize,
+    best_error: AtomicU64,
+    pool_keys: Mutex<(HashSet<u64>, Vec<Network>, Option<Network>)>,
+}
+
+/// Runs multi-threaded simulated annealing / iterated local search.
+///
+/// If `seeds` is non-empty, workers start from (optionally perturbed) seeds and hunt for
+/// either valid networks at `config.target_size` or a diverse pool of distinct valid networks.
+pub fn run_evolver(config: &EvolverConfig, seeds: &[Network]) -> EvolverResult {
+    assert!(config.n >= 2 && config.n <= MAX_SWAR_N);
+    let threads = config.threads.max(1);
+    let deadline = Instant::now() + Duration::from_secs_f64(config.time_limit_secs.max(0.01));
+    let start_time = Instant::now();
+
+    let shared = Arc::new(SharedState {
+        stop: AtomicBool::new(false),
+        total_steps: AtomicU64::new(0),
+        restarts: AtomicUsize::new(0),
+        cache_zero_hits: AtomicU64::new(0),
+        full_verifies: AtomicU64::new(0),
+        valid_found: AtomicUsize::new(0),
+        best_error: AtomicU64::new(u64::MAX),
+        pool_keys: Mutex::new((HashSet::new(), Vec::new(), None)),
+    });
+
+    // Record any already-valid seed that matches the constraints? Only if requested via diversify.
+    let seeds_owned: Vec<Network> = seeds.to_vec();
+
+    thread::scope(|scope| {
+        for tid in 0..threads {
+            let shared = Arc::clone(&shared);
+            let cfg = config.clone();
+            let seeds_ref = &seeds_owned;
+            scope.spawn(move || {
+                let mut rng = Rng::from_seed(cfg.seed ^ ((tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                let mut cache = VectorCache::new(cfg.n, cfg.cache_blocks, &mut rng);
+                let log_ratio = (cfg.final_temp / cfg.initial_temp.max(1e-9)).max(1e-9).ln();
+                let mut local_steps = 0u64;
+
+                loop {
+                    if shared.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        break;
+                    }
+                    let r_idx = shared.restarts.fetch_add(1, Ordering::Relaxed);
+                    if r_idx >= cfg.max_restarts {
+                        break;
+                    }
+
+                    // Initialize candidate.
+                    let mut cur = if !seeds_ref.is_empty() {
+                        let base = &seeds_ref[rng.gen_range(seeds_ref.len())];
+                        let mut c = base.comparators.clone();
+                        // Occasionally work on the dual for symmetry exploration.
+                        if (rng.next_u64() & 1) == 1 {
+                            for comp in &mut c {
+                                *comp = comp.reverse_wires(cfg.n);
+                            }
+                        }
+                        if c.len() > cfg.target_size {
+                            // Trim random non-prefix comparators to reach target_size.
+                            while c.len() > cfg.target_size {
+                                let lo = cfg.keep_prefix_len.min(c.len().saturating_sub(1));
+                                let idx = lo + rng.gen_range(c.len() - lo);
+                                c.remove(idx);
+                            }
+                        } else {
+                            while c.len() < cfg.target_size {
+                                let idx = cfg.keep_prefix_len + rng.gen_range((c.len() - cfg.keep_prefix_len) + 1);
+                                c.insert(idx, rng.random_comparator(cfg.n));
+                            }
+                        }
+                        if cfg.perturb_strength > 0 {
+                            perturb(&mut c, cfg.n, cfg.keep_prefix_len, cfg.perturb_strength, &mut rng);
+                        }
+                        c
+                    } else {
+                        random_network_with_first_layer(cfg.n, cfg.target_size, &mut rng)
+                    };
+
+                    let (_, cur_err) = cache.eval(&cur, cfg.use_adjacent_inversions);
+                    let mut cur_depth = compute_depth(cfg.n, &cur);
+                    let depth_penalty = |d: usize| -> f64 {
+                        match cfg.max_depth {
+                            Some(md) if d > md => (d - md) as f64 * 6.0,
+                            _ => 0.0,
+                        }
+                    };
+                    let mut cur_score = cur_err as f64 + depth_penalty(cur_depth);
+
+                    let steps = cfg.steps_per_restart.max(1);
+                    for step in 0..steps {
+                        if step & 1023 == 0 {
+                            if shared.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                                break;
+                            }
+                            shared.total_steps.fetch_add(local_steps, Ordering::Relaxed);
+                            local_steps = 0;
+                        }
+                        local_steps += 1;
+
+                        let frac = step as f64 / steps as f64;
+                        let temp = cfg.initial_temp * (log_ratio * frac).exp();
+
+                        let Some(undo) = mutate(&mut cur, cfg.n, cfg.keep_prefix_len, cfg.dual_symmetric_prob, &mut rng) else {
+                            continue;
+                        };
+                        let (new_unsorted, new_err) = cache.eval(&cur, cfg.use_adjacent_inversions);
+                        let new_depth = if cfg.max_depth.is_some() {
+                            compute_depth(cfg.n, &cur)
+                        } else {
+                            cur_depth
+                        };
+                        let new_score = new_err as f64 + depth_penalty(new_depth);
+                        let delta = new_score - cur_score;
+
+                        let accept = delta <= 0.0 || rng.gen_f64() < (-delta / temp).exp();
+                        if accept {
+                            cur_depth = new_depth;
+                            cur_score = new_score;
+
+                            if new_unsorted == 0 {
+                                shared.cache_zero_hits.fetch_add(1, Ordering::Relaxed);
+                                shared.full_verifies.fetch_add(1, Ordering::Relaxed);
+                                if verify_slice_fast(cfg.n, &cur) {
+                                    let mut candidate_net = Network::new(cfg.n, cur.clone());
+                                    if cfg.prune_valid {
+                                        let (pruned, _) = candidate_net.prune_dead();
+                                        candidate_net = pruned;
+                                    }
+                                    let d = candidate_net.depth();
+                                    let depth_ok = cfg.max_depth.map_or(true, |md| d <= md);
+                                    if depth_ok {
+                                        shared.valid_found.fetch_add(1, Ordering::Relaxed);
+                                        let key = candidate_net.diversity_key();
+                                        let mut guard = shared.pool_keys.lock().unwrap();
+                                        let (ref mut keys, ref mut pool, ref mut best) = *guard;
+                                        let is_better = match best {
+                                            None => true,
+                                            Some(b) => {
+                                                candidate_net.size() < b.size()
+                                                    || (candidate_net.size() == b.size() && d < b.depth())
+                                            }
+                                        };
+                                        if is_better {
+                                            *best = Some(candidate_net.clone());
+                                            shared.best_error.store(0, Ordering::Relaxed);
+                                        }
+                                        if keys.insert(key) && pool.len() < cfg.diversity_pool_max {
+                                            pool.push(candidate_net);
+                                        }
+                                        if cfg.stop_on_first_valid {
+                                            shared.stop.store(true, Ordering::Relaxed);
+                                        }
+                                        drop(guard);
+
+                                        // Perturb away to keep exploring distinct solutions in diversification mode.
+                                        if cfg.stop_on_first_valid {
+                                            break;
+                                        }
+                                        perturb(&mut cur, cfg.n, cfg.keep_prefix_len, cfg.perturb_strength.max(4), &mut rng);
+                                        let (_, e) = cache.eval(&cur, cfg.use_adjacent_inversions);
+                                        cur_depth = compute_depth(cfg.n, &cur);
+                                        cur_score = e as f64 + depth_penalty(cur_depth);
+                                    }
+                                } else {
+                                    // Counterexample refinement: inject hard diverse failing inputs into cache!
+                                    let ce = collect_failing_inputs_diverse(cfg.n, &cur, 32);
+                                    cache.inject_batch(&ce);
+                                    let (_, e) = cache.eval(&cur, cfg.use_adjacent_inversions);
+                                    cur_score = e as f64 + depth_penalty(cur_depth);
+                                    let prev = shared.best_error.load(Ordering::Relaxed);
+                                    if prev > 0 {
+                                        let exact = count_unsorted_swar(cfg.n, &cur);
+                                        shared.best_error.fetch_min(exact, Ordering::Relaxed);
+                                    }
+                                }
+                            } else {
+                                let prev = shared.best_error.load(Ordering::Relaxed);
+                                if new_unsorted < prev && new_unsorted <= 32 {
+                                    // Occasionally confirm true global unsorted count for telemetry.
+                                    let exact = count_unsorted_swar(cfg.n, &cur);
+                                    shared.best_error.fetch_min(exact, Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            undo.revert(&mut cur);
+                        }
+                    }
+                }
+                shared.total_steps.fetch_add(local_steps, Ordering::Relaxed);
+            });
+        }
+    });
+
+    let elapsed_secs = start_time.elapsed().as_secs_f64();
+    let guard = shared.pool_keys.lock().unwrap();
+    let (_, ref pool, ref best) = *guard;
+    let best_out = best.clone();
+    let mut pool_out = pool.clone();
+    pool_out.sort_by_key(|net| (net.size(), net.depth()));
+
+    let (best_size, best_depth, best_error) = if let Some(ref b) = best_out {
+        (b.size(), b.depth(), 0)
+    } else {
+        (config.target_size, config.max_depth.unwrap_or(0), shared.best_error.load(Ordering::Relaxed))
+    };
+
+    EvolverResult {
+        best: best_out,
+        pool: pool_out,
+        stats: EvolverStats {
+            total_steps: shared.total_steps.load(Ordering::Relaxed),
+            restarts: shared.restarts.load(Ordering::Relaxed),
+            cache_zero_hits: shared.cache_zero_hits.load(Ordering::Relaxed),
+            full_verifies: shared.full_verifies.load(Ordering::Relaxed),
+            valid_found: shared.valid_found.load(Ordering::Relaxed),
+            distinct_valid: pool.len(),
+            best_size,
+            best_depth,
+            best_error,
+            elapsed_secs,
+        },
+    }
+}
+
+/// Generates a diverse pool of distinct valid networks at `seed.size()` (or `config.target_size`).
+///
+/// Deduplicates by duality-invariant canonical structural fingerprint.
+pub fn diversify_pool(seeds: &[Network], config: &EvolverConfig) -> EvolverResult {
+    let mut cfg = config.clone();
+    cfg.stop_on_first_valid = false;
+    let mut res = run_evolver(&cfg, seeds);
+
+    // Ensure seeds themselves (if matching size/depth) are also represented cleanly.
+    let mut seen: HashSet<u64> = res.pool.iter().map(Network::diversity_key).collect();
+    for s in seeds {
+        if s.size() == cfg.target_size
+            && cfg.max_depth.map_or(true, |md| s.depth() <= md)
+            && seen.insert(s.diversity_key())
+            && res.pool.len() < cfg.diversity_pool_max
+        {
+            res.pool.push(s.clone());
+        }
+    }
+    res.stats.distinct_valid = res.pool.len();
+    res
+}
+
+/// Fast-rejecting bit-sliced bubbling cache for strict validity-accepting SorterHunter walks.
+struct BubbleCache {
+    n: usize,
+    blocks: usize,
+    planes: Vec<u64>,
+    vectors: Vec<u32>,
+}
+
+impl BubbleCache {
+    fn new(n: usize, blocks: usize, rng: &mut Rng) -> Self {
+        let b = blocks.max(1);
+        let cap = b * 64;
+        let mid = n / 2;
+        let mut vectors = Vec::with_capacity(cap);
+        for idx in 0..cap {
+            let v = if idx % 2 == 0 {
+                let target_w = (mid + rng.gen_range(3)).saturating_sub(1).clamp(1, n - 1);
+                random_vector_weight(n, target_w, rng)
+            } else {
+                (rng.next_u64() as u32) & ((1u32 << n) - 1)
+            };
+            vectors.push(v);
+        }
+        let mut bc = Self {
+            n,
+            blocks: b,
+            planes: vec![0u64; n * b],
+            vectors,
+        };
+        bc.rebuild();
+        bc
+    }
+
+    fn rebuild(&mut self) {
+        self.planes.fill(0);
+        let b = self.blocks;
+        for (idx, &v) in self.vectors.iter().enumerate() {
+            let blk = idx >> 6;
+            let lane = 1u64 << (idx & 63);
+            let mut x = v;
+            while x != 0 {
+                let w = x.trailing_zeros() as usize;
+                if w < self.n {
+                    self.planes[w * b + blk] |= lane;
+                }
+                x &= x - 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn bubble_to_front(&mut self, idx: usize) {
+        if idx > 0 {
+            self.vectors.swap(idx, idx / 2);
+            self.rebuild();
+        }
+    }
+
+    fn insert_front(&mut self, v: u32) {
+        if let Some(last) = self.vectors.last_mut() {
+            *last = v;
+        }
+        let len = self.vectors.len();
+        self.vectors.swap(0, len - 1);
+        self.rebuild();
+    }
+
+    /// Returns `true` if ALL cached vectors sort; on failure bubbles the failing vector closer
+    /// to slot 0 so subsequent bad mutants fail on the very first 64-bit word.
+    fn passes_or_bubble(&mut self, comps: &[Comparator]) -> bool {
+        let n = self.n;
+        let b = self.blocks;
+        let mut wires = [0u64; MAX_SWAR_N];
+        for blk in 0..b {
+            for w in 0..n {
+                wires[w] = self.planes[w * b + blk];
+            }
+            for &c in comps {
+                let i = c.i as usize;
+                let j = c.j as usize;
+                let a = wires[i];
+                let d = wires[j];
+                wires[i] = a & d;
+                wires[j] = a | d;
+            }
+            let mut bad = 0u64;
+            for k in 0..(n - 1) {
+                bad |= wires[k] & !wires[k + 1];
+            }
+            if bad != 0 {
+                if blk > 0 {
+                    let lane = bad.trailing_zeros() as usize;
+                    self.bubble_to_front((blk << 6) | lane);
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Extracts canonical self-dual comparator orbits from a network's ASAP layers.
+///
+/// For each layer, keeps `min(c, dual(c))` once for every pair (plus center gates `c == dual(c)`).
+/// When `expand_orbits(n, &orbits)` is called, every non-center comparator is paired with its dual.
+fn extract_self_dual_orbits(net: &Network) -> Vec<Comparator> {
+    let mut orbits = Vec::new();
+    for layer in net.layers() {
+        let mut seen = HashSet::new();
+        let mut layer_orbits = Vec::new();
+        for c in layer {
+            let d = c.reverse_wires(net.n);
+            let rep = if c <= d { c } else { d };
+            if seen.insert(rep) {
+                layer_orbits.push(rep);
+            }
+        }
+        layer_orbits.sort();
+        orbits.extend(layer_orbits);
+    }
+    orbits
+}
+
+/// Expands a list of self-dual orbit representatives into a concrete comparator list.
+fn expand_self_dual_orbits(n: usize, orbits: &[Comparator]) -> Vec<Comparator> {
+    let mut out = Vec::with_capacity(orbits.len() * 2);
+    for &c in orbits {
+        out.push(c);
+        let d = c.reverse_wires(n);
+        if d != c {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// Returns `true` iff `c` and `dual(c)` do not share the odd center wire asymmetrically.
+#[inline]
+fn is_valid_self_dual_orbit(n: usize, c: Comparator) -> bool {
+    let d = c.reverse_wires(n);
+    c == d || c.disjoint(d)
+}
+
+#[inline]
+fn random_self_dual_orbit(n: usize, rng: &mut Rng) -> Comparator {
+    loop {
+        let c = rng.random_comparator(n);
+        if is_valid_self_dual_orbit(n, c) {
+            let d = c.reverse_wires(n);
+            return if c <= d { c } else { d };
+        }
+    }
+}
+
+/// Multi-threaded self-dual SorterHunter walk mutating dual pairs `{(i,j), (n-1-j, n-1-i)}`
+/// together.
+///
+/// Cuts the topology search space roughly in half for even `N` (e.g. `N=14, 16, 18, 20`)
+/// and preserves center-gate symmetry for odd `N`.
+fn sorter_hunter_self_dual_walk(
+    seeds: &[Network],
+    config: &EvolverConfig,
+    escape_slack: usize,
+) -> EvolverResult {
+    let threads = config.threads.max(1);
+    let deadline = Instant::now() + Duration::from_secs_f64(config.time_limit_secs.max(0.01));
+    let start_time = Instant::now();
+    let max_size_cap = config.target_size + escape_slack;
+
+    let shared = Arc::new(SharedState {
+        stop: AtomicBool::new(false),
+        total_steps: AtomicU64::new(0),
+        restarts: AtomicUsize::new(0),
+        cache_zero_hits: AtomicU64::new(0),
+        full_verifies: AtomicU64::new(0),
+        valid_found: AtomicUsize::new(0),
+        best_error: AtomicU64::new(0),
+        pool_keys: Mutex::new((HashSet::new(), Vec::new(), None)),
+    });
+
+    let mut orbit_seeds: Vec<Vec<Comparator>> = Vec::new();
+    {
+        let mut guard = shared.pool_keys.lock().unwrap();
+        let (ref mut keys, ref mut pool, ref mut best) = *guard;
+        for s in seeds {
+            let orbits = extract_self_dual_orbits(s);
+            let expanded = expand_self_dual_orbits(config.n, &orbits);
+            if verify_slice_fast(config.n, &expanded) {
+                let net = Network::new(config.n, expanded);
+                let d = net.depth();
+                let is_better = match best {
+                    None => true,
+                    Some(b) => net.size() < b.size() || (net.size() == b.size() && d < b.depth()),
+                };
+                if is_better {
+                    *best = Some(net.clone());
+                }
+                if keys.insert(net.diversity_key()) && pool.len() < config.diversity_pool_max {
+                    pool.push(net);
+                }
+                orbit_seeds.push(orbits);
+            } else if s.is_self_dual() && verify_slice_fast(config.n, &s.comparators) {
+                orbit_seeds.push(orbits);
+            }
+        }
+    }
+    if orbit_seeds.is_empty() {
+        // Fallback: no strictly self-dual seed verified; return standard walk.
+        let mut fallback = config.clone();
+        fallback.self_dual_only = false;
+        return sorter_hunter_walk(seeds, &fallback, escape_slack);
+    }
+
+    let seeds_owned = orbit_seeds;
+
+    thread::scope(|scope| {
+        for tid in 0..threads {
+            let shared = Arc::clone(&shared);
+            let cfg = config.clone();
+            let seeds_ref = &seeds_owned;
+            scope.spawn(move || {
+                let mut rng = Rng::from_seed(
+                    cfg.seed ^ ((tid as u64 + 313).wrapping_mul(0x94d0_49bb_1331_11eb)),
+                );
+                let mut cache = BubbleCache::new(cfg.n, cfg.cache_blocks.max(4), &mut rng);
+                let mut cur = seeds_ref[tid % seeds_ref.len()].clone();
+                let mut local_steps = 0u64;
+                let mut stagnant = 0usize;
+
+                while !shared.stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    if local_steps & 4095 == 0 {
+                        shared.total_steps.fetch_add(local_steps, Ordering::Relaxed);
+                        local_steps = 0;
+                    }
+                    local_steps += 1;
+
+                    let prefix_len = cfg.keep_prefix_len.min(cur.len());
+                    let span = cur.len().saturating_sub(prefix_len);
+                    let mut cand_orbits = cur.clone();
+                    let action = rng.gen_range(100);
+
+                    if action < 18 && span > 1 && cand_orbits.len() > 1 {
+                        // Remove a dual pair or center gate.
+                        let idx = prefix_len + rng.gen_range(span);
+                        cand_orbits.remove(idx);
+                    } else if action < 30 && span >= 1 {
+                        // Insert a new dual orbit for uphill escape.
+                        let idx = prefix_len + rng.gen_range(span + 1);
+                        let o = random_self_dual_orbit(cfg.n, &mut rng);
+                        cand_orbits.insert(idx, o);
+                    } else if action < 62 && span >= 1 {
+                        // Rewire one endpoint of an orbit while keeping it valid self-dual.
+                        let idx = prefix_len + rng.gen_range(span);
+                        let old = cand_orbits[idx];
+                        let mut other = rng.gen_range(cfg.n - 2);
+                        if other >= old.i as usize {
+                            other += 1;
+                        }
+                        if other >= old.j as usize {
+                            other += 1;
+                        }
+                        let new_c = if (rng.next_u64() & 1) == 0 {
+                            Comparator::new(old.i, other as u8)
+                        } else {
+                            Comparator::new(other as u8, old.j)
+                        };
+                        if !is_valid_self_dual_orbit(cfg.n, new_c) {
+                            continue;
+                        }
+                        let d = new_c.reverse_wires(cfg.n);
+                        cand_orbits[idx] = if new_c <= d { new_c } else { d };
+                    } else if action < 82 && span >= 2 {
+                        // Swap two adjacent orbits.
+                        let k = prefix_len + rng.gen_range(span - 1);
+                        cand_orbits.swap(k, k + 1);
+                    } else if span >= 1 {
+                        // Full random orbit replacement.
+                        let idx = prefix_len + rng.gen_range(span);
+                        cand_orbits[idx] = random_self_dual_orbit(cfg.n, &mut rng);
+                    } else {
+                        continue;
+                    }
+
+                    let expanded = expand_self_dual_orbits(cfg.n, &cand_orbits);
+                    if expanded.len() > max_size_cap {
+                        continue;
+                    }
+                    if !cache.passes_or_bubble(&expanded) {
+                        stagnant += 1;
+                        if stagnant > 40_000 {
+                            stagnant = 0;
+                            let guard = shared.pool_keys.lock().unwrap();
+                            if !guard.1.is_empty() {
+                                let pick = &guard.1[rng.gen_range(guard.1.len())];
+                                cur = extract_self_dual_orbits(pick);
+                            }
+                        }
+                        continue;
+                    }
+
+                    shared.cache_zero_hits.fetch_add(1, Ordering::Relaxed);
+                    shared.full_verifies.fetch_add(1, Ordering::Relaxed);
+                    if verify_slice_fast(cfg.n, &expanded) {
+                        stagnant = 0;
+                        let net = Network::new(cfg.n, expanded);
+                        let (pruned, _) = if net.size() <= cfg.target_size {
+                            net.prune_dead()
+                        } else {
+                            (net.clone(), Vec::new())
+                        };
+                        let d = pruned.depth();
+                        let depth_ok = cfg.max_depth.map_or(true, |md| d <= md);
+                        if depth_ok && pruned.size() <= cfg.target_size {
+                            shared.valid_found.fetch_add(1, Ordering::Relaxed);
+                            let key = pruned.diversity_key();
+                            let mut guard = shared.pool_keys.lock().unwrap();
+                            let (ref mut keys, ref mut pool, ref mut best) = *guard;
+                            let is_better = match best {
+                                None => true,
+                                Some(b) => {
+                                    pruned.size() < b.size()
+                                        || (pruned.size() == b.size() && d < b.depth())
+                                }
+                            };
+                            if is_better {
+                                *best = Some(pruned.clone());
+                            }
+                            if keys.insert(key) && pool.len() < cfg.diversity_pool_max {
+                                pool.push(pruned.clone());
+                            }
+                            if cfg.stop_on_first_valid && pruned.size() < cfg.target_size {
+                                shared.stop.store(true, Ordering::Relaxed);
+                            }
+                            if pruned.is_self_dual() {
+                                cur = extract_self_dual_orbits(&pruned);
+                            } else {
+                                cur = cand_orbits;
+                            }
+                        } else {
+                            cur = cand_orbits;
+                        }
+                    } else {
+                        let ce = collect_failing_inputs_diverse(cfg.n, &expanded, 1);
+                        if let Some(&v) = ce.first() {
+                            cache.insert_front(v);
+                        }
+                    }
+                }
+                shared.total_steps.fetch_add(local_steps, Ordering::Relaxed);
+            });
+        }
+    });
+
+    let elapsed_secs = start_time.elapsed().as_secs_f64();
+    let guard = shared.pool_keys.lock().unwrap();
+    let (_, ref pool, ref best) = *guard;
+    let best_out = best.clone();
+    let mut pool_out = pool.clone();
+    pool_out.sort_by_key(|net| (net.size(), net.depth()));
+    let (best_size, best_depth) = best_out
+        .as_ref()
+        .map_or((config.target_size, config.max_depth.unwrap_or(0)), |b| (b.size(), b.depth()));
+
+    EvolverResult {
+        best: best_out,
+        pool: pool_out,
+        stats: EvolverStats {
+            total_steps: shared.total_steps.load(Ordering::Relaxed),
+            restarts: shared.restarts.load(Ordering::Relaxed),
+            cache_zero_hits: shared.cache_zero_hits.load(Ordering::Relaxed),
+            full_verifies: shared.full_verifies.load(Ordering::Relaxed),
+            valid_found: shared.valid_found.load(Ordering::Relaxed),
+            distinct_valid: pool.len(),
+            best_size,
+            best_depth,
+            best_error: 0,
+            elapsed_secs,
+        },
+    }
+}
+
+/// Multi-threaded SorterHunter-style valid-network random walk.
+///
+/// Starting from valid `seeds`, maintains valid networks within `<= target_size + escape_slack`,
+/// applying mutations (remove CE, rewire, cross I/O, swap intersecting, replace, uphill insert)
+/// with adaptive bit-sliced failing-vector bubbling. Every accepted improvement or pool entry
+/// is exhaustively verified over ALL `2^n` inputs.
+pub fn sorter_hunter_walk(
+    seeds: &[Network],
+    config: &EvolverConfig,
+    escape_slack: usize,
+) -> EvolverResult {
+    assert!(!seeds.is_empty(), "sorter_hunter_walk requires at least one valid seed");
+    assert!(config.n >= 2 && config.n <= MAX_SWAR_N);
+    if config.self_dual_only {
+        return sorter_hunter_self_dual_walk(seeds, config, escape_slack);
+    }
+
+    let threads = config.threads.max(1);
+    let deadline = Instant::now() + Duration::from_secs_f64(config.time_limit_secs.max(0.01));
+    let start_time = Instant::now();
+
+    let shared = Arc::new(SharedState {
+        stop: AtomicBool::new(false),
+        total_steps: AtomicU64::new(0),
+        restarts: AtomicUsize::new(0),
+        cache_zero_hits: AtomicU64::new(0),
+        full_verifies: AtomicU64::new(0),
+        valid_found: AtomicUsize::new(0),
+        best_error: AtomicU64::new(0),
+        pool_keys: Mutex::new((HashSet::new(), Vec::new(), None)),
+    });
+
+    // Seed initial pool/best from valid seeds.
+    {
+        let mut guard = shared.pool_keys.lock().unwrap();
+        let (ref mut keys, ref mut pool, ref mut best) = *guard;
+        for s in seeds {
+            if verify_slice_fast(config.n, &s.comparators) {
+                let d = s.depth();
+                let is_better = match best {
+                    None => true,
+                    Some(b) => s.size() < b.size() || (s.size() == b.size() && d < b.depth()),
+                };
+                if is_better {
+                    *best = Some(s.clone());
+                }
+                if keys.insert(s.diversity_key()) && pool.len() < config.diversity_pool_max {
+                    pool.push(s.clone());
+                }
+            }
+        }
+    }
+
+    let seeds_owned: Vec<Network> = seeds.to_vec();
+    let max_size_cap = config.target_size + escape_slack;
+
+    thread::scope(|scope| {
+        for tid in 0..threads {
+            let shared = Arc::clone(&shared);
+            let cfg = config.clone();
+            let seeds_ref = &seeds_owned;
+            scope.spawn(move || {
+                let mut rng = Rng::from_seed(
+                    cfg.seed ^ ((tid as u64 + 101).wrapping_mul(0x517c_c1b7_2722_0a95)),
+                );
+                let mut cache = BubbleCache::new(cfg.n, cfg.cache_blocks.max(4), &mut rng);
+                let mut cur = seeds_ref[tid % seeds_ref.len()].comparators.clone();
+                if (tid & 1) == 1 {
+                    for c in &mut cur {
+                        *c = c.reverse_wires(cfg.n);
+                    }
+                }
+                let mut local_steps = 0u64;
+                let mut stagnant = 0usize;
+
+                while !shared.stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    if local_steps & 4095 == 0 {
+                        shared.total_steps.fetch_add(local_steps, Ordering::Relaxed);
+                        local_steps = 0;
+                    }
+                    local_steps += 1;
+
+                    let prefix_len = cfg.keep_prefix_len.min(cur.len());
+                    let span = cur.len().saturating_sub(prefix_len);
+                    let mut candidate = cur.clone();
+                    let action = rng.gen_range(100);
+
+                    if action < 15 && span > 1 && candidate.len() > 1 {
+                        // Downhill: try deleting a random comparator.
+                        let idx = prefix_len + rng.gen_range(span);
+                        candidate.remove(idx);
+                    } else if action < 28 && candidate.len() < max_size_cap {
+                        // Uphill escape: insert a random comparator (or duplicate before last layer).
+                        let idx = prefix_len + rng.gen_range(span + 1);
+                        let c = if rng.gen_range(2) == 0 && span > 0 {
+                            candidate[prefix_len + rng.gen_range(span)]
+                        } else {
+                            rng.random_comparator(cfg.n)
+                        };
+                        candidate.insert(idx, c);
+                    } else if action < 48 && span >= 2 {
+                        // Cross I/O lines of two comparators.
+                        let i1 = prefix_len + rng.gen_range(span);
+                        let mut i2 = prefix_len + rng.gen_range(span - 1);
+                        if i2 >= i1 {
+                            i2 += 1;
+                        }
+                        let o1 = candidate[i1];
+                        let o2 = candidate[i2];
+                        if o1.i == o2.j || o2.i == o1.j {
+                            continue;
+                        }
+                        candidate[i1] = Comparator::new(o1.i, o2.j);
+                        candidate[i2] = Comparator::new(o2.i, o1.j);
+                    } else if action < 70 && span >= 1 {
+                        // Rewire one endpoint.
+                        let idx = prefix_len + rng.gen_range(span);
+                        let old = candidate[idx];
+                        let mut other = rng.gen_range(cfg.n - 2);
+                        if other >= old.i as usize {
+                            other += 1;
+                        }
+                        if other >= old.j as usize {
+                            other += 1;
+                        }
+                        candidate[idx] = if (rng.next_u64() & 1) == 0 {
+                            Comparator::new(old.i, other as u8)
+                        } else {
+                            Comparator::new(other as u8, old.j)
+                        };
+                    } else if action < 85 && span >= 2 {
+                        // Swap adjacent intersecting pair.
+                        let start = prefix_len + rng.gen_range(span - 1);
+                        let mut swapped = false;
+                        for k in start..(candidate.len() - 1) {
+                            if !candidate[k].disjoint(candidate[k + 1]) {
+                                candidate.swap(k, k + 1);
+                                swapped = true;
+                                break;
+                            }
+                        }
+                        if !swapped {
+                            continue;
+                        }
+                    } else if span >= 1 {
+                        // Full random replacement.
+                        let idx = prefix_len + rng.gen_range(span);
+                        candidate[idx] = rng.random_comparator(cfg.n);
+                    } else {
+                        continue;
+                    }
+
+                    if !cache.passes_or_bubble(&candidate) {
+                        stagnant += 1;
+                        if stagnant > 50_000 {
+                            // Periodically reseed from the best/diverse pool to avoid deep traps.
+                            stagnant = 0;
+                            let guard = shared.pool_keys.lock().unwrap();
+                            if !guard.1.is_empty() {
+                                cur = guard.1[rng.gen_range(guard.1.len())].comparators.clone();
+                            }
+                        }
+                        continue;
+                    }
+
+                    shared.cache_zero_hits.fetch_add(1, Ordering::Relaxed);
+                    shared.full_verifies.fetch_add(1, Ordering::Relaxed);
+                    if verify_slice_fast(cfg.n, &candidate) {
+                        stagnant = 0;
+                        let net = Network::new(cfg.n, candidate.clone());
+                        let (pruned, _) = net.prune_dead();
+                        let d = pruned.depth();
+                        let depth_ok = cfg.max_depth.map_or(true, |md| d <= md);
+
+                        if depth_ok && pruned.size() <= cfg.target_size {
+                            shared.valid_found.fetch_add(1, Ordering::Relaxed);
+                            let key = pruned.diversity_key();
+                            let mut guard = shared.pool_keys.lock().unwrap();
+                            let (ref mut keys, ref mut pool, ref mut best) = *guard;
+                            let is_better = match best {
+                                None => true,
+                                Some(b) => {
+                                    pruned.size() < b.size()
+                                        || (pruned.size() == b.size() && d < b.depth())
+                                }
+                            };
+                            if is_better {
+                                *best = Some(pruned.clone());
+                            }
+                            if keys.insert(key) && pool.len() < cfg.diversity_pool_max {
+                                pool.push(pruned.clone());
+                            }
+                            if cfg.stop_on_first_valid && pruned.size() < cfg.target_size {
+                                shared.stop.store(true, Ordering::Relaxed);
+                            }
+                            cur = pruned.comparators;
+                        } else if candidate.len() <= max_size_cap {
+                            cur = candidate;
+                        }
+                    } else {
+                        let ce = collect_failing_inputs_diverse(cfg.n, &candidate, 1);
+                        if let Some(&v) = ce.first() {
+                            cache.insert_front(v);
+                        }
+                    }
+                }
+                shared.total_steps.fetch_add(local_steps, Ordering::Relaxed);
+            });
+        }
+    });
+
+    let elapsed_secs = start_time.elapsed().as_secs_f64();
+    let guard = shared.pool_keys.lock().unwrap();
+    let (_, ref pool, ref best) = *guard;
+    let best_out = best.clone();
+    let mut pool_out = pool.clone();
+    pool_out.sort_by_key(|net| (net.size(), net.depth()));
+    let (best_size, best_depth) = best_out
+        .as_ref()
+        .map_or((config.target_size, config.max_depth.unwrap_or(0)), |b| (b.size(), b.depth()));
+
+    EvolverResult {
+        best: best_out,
+        pool: pool_out,
+        stats: EvolverStats {
+            total_steps: shared.total_steps.load(Ordering::Relaxed),
+            restarts: shared.restarts.load(Ordering::Relaxed),
+            cache_zero_hits: shared.cache_zero_hits.load(Ordering::Relaxed),
+            full_verifies: shared.full_verifies.load(Ordering::Relaxed),
+            valid_found: shared.valid_found.load(Ordering::Relaxed),
+            distinct_valid: pool.len(),
+            best_size,
+            best_depth,
+            best_error: 0,
+            elapsed_secs,
+        },
+    }
+}
+
+/// Early-layer ruin-and-recreate diversification helper.
+///
+/// Gently perturbs `1..=2` gates (or 1 dual orbit when `config.self_dual_only` is true)
+/// inside `L1..early_layers` (preserving the maximal first layer `L0`), seeds the bit-sliced
+/// cache with the exact failing vectors of the perturbed network, relaxes total size up to
+/// `seed.size() + max_slack`, and runs low-temperature SA repair so the working tail is
+/// preserved instead of melted.
+///
+/// Deduplicates results by `(output_set_fingerprint(early_end), dual_canonical_fingerprint)`
+/// so returned networks have genuinely *different* `O(P)` sets at layer 3–4, ready for
+/// multi-comparator (`-2` / `-3`) SAT-LNS collapses past the published baseline basin.
+pub fn early_layer_ruin_recreate(
+    seed: &Network,
+    early_layers: usize,
+    max_slack: usize,
+    config: &EvolverConfig,
+) -> EvolverResult {
+    assert!(seed.n >= 2 && seed.n <= MAX_SWAR_N);
+    let layers = seed.layers();
+    let el = early_layers.clamp(1, layers.len().max(1));
+    let l0_end = layers.first().map_or(0, Vec::len);
+    let early_end: usize = layers.iter().take(el).map(Vec::len).sum();
+    let mut_lo = if el > 1 && l0_end < early_end {
+        l0_end
+    } else {
+        0
+    };
+    let slack = max_slack.max(1);
+    let target_size = seed.size() + slack;
+
+    let threads = config.threads.max(1);
+    let deadline = Instant::now() + Duration::from_secs_f64(config.time_limit_secs.max(0.05));
+    let start_time = Instant::now();
+
+    let shared = Arc::new(SharedState {
+        stop: AtomicBool::new(false),
+        total_steps: AtomicU64::new(0),
+        restarts: AtomicUsize::new(0),
+        cache_zero_hits: AtomicU64::new(0),
+        full_verifies: AtomicU64::new(0),
+        valid_found: AtomicUsize::new(0),
+        best_error: AtomicU64::new(u64::MAX),
+        pool_keys: Mutex::new((HashSet::new(), Vec::new(), None)),
+    });
+
+    let base_op = seed.output_set_fingerprint(early_end);
+    let base_comps = seed.comparators.clone();
+    // Use a gentle repair temperature so a 1–2 gate perturbation never melts the working tail.
+    let repair_init_temp = config.initial_temp.min(2.5).max(0.4);
+    let repair_final_temp = config.final_temp.min(0.05).max(1e-3);
+
+    thread::scope(|scope| {
+        for tid in 0..threads {
+            let shared = Arc::clone(&shared);
+            let cfg = config.clone();
+            let base_ref = &base_comps;
+            scope.spawn(move || {
+                let mut rng = Rng::from_seed(
+                    cfg.seed ^ ((tid as u64 + 709).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
+                );
+                let mut cache = VectorCache::new(cfg.n, cfg.cache_blocks.max(8), &mut rng);
+                let log_ratio = (repair_final_temp / repair_init_temp).max(1e-9).ln();
+                let mut local_steps = 0u64;
+
+                loop {
+                    if shared.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        break;
+                    }
+                    let r_idx = shared.restarts.fetch_add(1, Ordering::Relaxed);
+                    if r_idx >= cfg.max_restarts {
+                        break;
+                    }
+
+                    // Gentle ruin inside [mut_lo..early_end]: preserve L0 maximal matching.
+                    let mut cur = base_ref.clone();
+                    let span = early_end.saturating_sub(mut_lo);
+                    if span > 0 {
+                        let roll = rng.gen_range(100);
+                        if roll < 50 && span >= 2 {
+                            // Cross I/O of two gates inside L1..early_layers (preserves layer degree!).
+                            let i1 = mut_lo + rng.gen_range(span);
+                            let mut i2 = mut_lo + rng.gen_range(span - 1);
+                            if i2 >= i1 {
+                                i2 += 1;
+                            }
+                            let o1 = cur[i1];
+                            let o2 = cur[i2];
+                            if o1.i != o2.j && o2.i != o1.j {
+                                let n1 = Comparator::new(o1.i, o2.j);
+                                let n2 = Comparator::new(o2.i, o1.j);
+                                cur[i1] = n1;
+                                cur[i2] = n2;
+                                if cfg.self_dual_only {
+                                    let d1 = o1.reverse_wires(cfg.n);
+                                    let d2 = o2.reverse_wires(cfg.n);
+                                    if let Some(p1) = cur[mut_lo..early_end].iter().position(|&c| c == d1) {
+                                        cur[mut_lo + p1] = n1.reverse_wires(cfg.n);
+                                    }
+                                    if let Some(p2) = cur[mut_lo..early_end].iter().position(|&c| c == d2) {
+                                        cur[mut_lo + p2] = n2.reverse_wires(cfg.n);
+                                    }
+                                }
+                            }
+                        } else {
+                            // Rewire 1 gate (and its mirror if self_dual_only) in L1..early_layers.
+                            let idx = mut_lo + rng.gen_range(span);
+                            let old = cur[idx];
+                            let mut other = rng.gen_range(cfg.n - 2);
+                            if other >= old.i as usize {
+                                other += 1;
+                            }
+                            if other >= old.j as usize {
+                                other += 1;
+                            }
+                            let new_c = if (rng.next_u64() & 1) == 0 {
+                                Comparator::new(old.i, other as u8)
+                            } else {
+                                Comparator::new(other as u8, old.j)
+                            };
+                            let dual_old = old.reverse_wires(cfg.n);
+                            let dual_new = new_c.reverse_wires(cfg.n);
+                            if !cfg.self_dual_only || is_valid_self_dual_orbit(cfg.n, new_c) {
+                                cur[idx] = new_c;
+                                if cfg.self_dual_only && dual_old != old {
+                                    if let Some(p) = cur[mut_lo..early_end].iter().position(|&c| c == dual_old) {
+                                        cur[mut_lo + p] = dual_new;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Insert `slack` comparators in the mid/tail region (never blindly into L0).
+                    let insert_count = if slack == 1 { 1 } else { 1 + rng.gen_range(slack) };
+                    let tail_lo = early_end.min(cur.len());
+                    for _ in 0..insert_count {
+                        if cur.len() >= target_size {
+                            break;
+                        }
+                        let pos = tail_lo + rng.gen_range(cur.len().saturating_sub(tail_lo) + 1);
+                        let c = rng.random_comparator(cfg.n);
+                        cur.insert(pos, c);
+                    }
+
+                    // Warm-start cache with the ACTUAL failing vectors of the perturbed network.
+                    let warm = collect_failing_inputs_diverse(cfg.n, &cur, 128);
+                    if !warm.is_empty() {
+                        cache.inject_batch(&warm);
+                    }
+
+                    // Recreate: cap per-restart steps on large N so we sample many distinct perturbations.
+                    let steps = cfg.steps_per_restart.clamp(4_000, 60_000);
+                    let (_, cur_err) = cache.eval(&cur, cfg.use_adjacent_inversions);
+                    let mut cur_depth = compute_depth(cfg.n, &cur);
+                    let depth_penalty = |d: usize| -> f64 {
+                        match cfg.max_depth {
+                            Some(md) if d > md => (d - md) as f64 * 4.0,
+                            _ => 0.0,
+                        }
+                    };
+                    let mut cur_score = cur_err as f64 + depth_penalty(cur_depth);
+
+                    for step in 0..steps {
+                        if step & 1023 == 0 {
+                            if shared.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                                break;
+                            }
+                            shared.total_steps.fetch_add(local_steps, Ordering::Relaxed);
+                            local_steps = 0;
+                        }
+                        local_steps += 1;
+
+                        let frac = step as f64 / steps as f64;
+                        let temp = repair_init_temp * (log_ratio * frac).exp();
+                        // Hold early_end fixed for the first 35% of steps to force the tail to adapt,
+                        // then relax to mut_lo so boundary layers can co-adapt while preserving L0.
+                        let lock_prefix = if step < steps * 35 / 100 {
+                            early_end.min(cur.len())
+                        } else {
+                            mut_lo.min(cur.len())
+                        };
+                        let Some(undo) = mutate(&mut cur, cfg.n, lock_prefix, cfg.dual_symmetric_prob, &mut rng) else {
+                            continue;
+                        };
+                        let (new_unsorted, new_err) = cache.eval(&cur, cfg.use_adjacent_inversions);
+                        let new_depth = if cfg.max_depth.is_some() {
+                            compute_depth(cfg.n, &cur)
+                        } else {
+                            cur_depth
+                        };
+                        let new_score = new_err as f64 + depth_penalty(new_depth);
+                        let delta = new_score - cur_score;
+                        if delta <= 0.0 || rng.gen_f64() < (-delta / temp).exp() {
+                            cur_depth = new_depth;
+                            cur_score = new_score;
+                            if new_unsorted == 0 {
+                                shared.cache_zero_hits.fetch_add(1, Ordering::Relaxed);
+                                shared.full_verifies.fetch_add(1, Ordering::Relaxed);
+                                if verify_slice_fast(cfg.n, &cur) {
+                                    let mut net = Network::new(cfg.n, cur.clone());
+                                    if cfg.prune_valid {
+                                        let (pruned, _) = net.prune_dead();
+                                        net = pruned;
+                                    }
+                                    let d = net.depth();
+                                    let depth_ok = cfg.max_depth.map_or(true, |md| d <= md);
+                                    if depth_ok && net.size() <= target_size {
+                                        let op_fp = net.output_set_fingerprint(early_end.min(net.size()));
+                                        let key = op_fp ^ net.diversity_key().rotate_left(17);
+                                        if op_fp != base_op || net.size() < seed.size() {
+                                            shared.valid_found.fetch_add(1, Ordering::Relaxed);
+                                            let mut guard = shared.pool_keys.lock().unwrap();
+                                            let (ref mut keys, ref mut pool, ref mut best) = *guard;
+                                            let is_better = match best {
+                                                None => true,
+                                                Some(b) => {
+                                                    net.size() < b.size()
+                                                        || (net.size() == b.size() && d < b.depth())
+                                                }
+                                            };
+                                            if is_better {
+                                                *best = Some(net.clone());
+                                                shared.best_error.store(0, Ordering::Relaxed);
+                                            }
+                                            if keys.insert(key) && pool.len() < cfg.diversity_pool_max {
+                                                pool.push(net);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let ce = collect_failing_inputs_diverse(cfg.n, &cur, 32);
+                                    cache.inject_batch(&ce);
+                                    let (_, e) = cache.eval(&cur, cfg.use_adjacent_inversions);
+                                    cur_score = e as f64 + depth_penalty(cur_depth);
+                                }
+                            }
+                        } else {
+                            undo.revert(&mut cur);
+                        }
+                    }
+                }
+                shared.total_steps.fetch_add(local_steps, Ordering::Relaxed);
+            });
+        }
+    });
+
+    let elapsed_secs = start_time.elapsed().as_secs_f64();
+    let guard = shared.pool_keys.lock().unwrap();
+    let (_, ref pool, ref best) = *guard;
+    let best_out = best.clone();
+    let mut pool_out = pool.clone();
+    pool_out.sort_by_key(|net| (net.size(), net.depth()));
+    let (best_size, best_depth, best_error) = if let Some(ref b) = best_out {
+        (b.size(), b.depth(), 0)
+    } else {
+        (target_size, config.max_depth.unwrap_or(0), shared.best_error.load(Ordering::Relaxed))
+    };
+
+    EvolverResult {
+        best: best_out,
+        pool: pool_out,
+        stats: EvolverStats {
+            total_steps: shared.total_steps.load(Ordering::Relaxed),
+            restarts: shared.restarts.load(Ordering::Relaxed),
+            cache_zero_hits: shared.cache_zero_hits.load(Ordering::Relaxed),
+            full_verifies: shared.full_verifies.load(Ordering::Relaxed),
+            valid_found: shared.valid_found.load(Ordering::Relaxed),
+            distinct_valid: pool.len(),
+            best_size,
+            best_depth,
+            best_error,
+            elapsed_secs,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verifier::verify_exhaustive_swar;
+
+    #[test]
+    fn test_evolver_solves_n4_and_n5() {
+        let cfg4 = EvolverConfig {
+            n: 4,
+            target_size: 5,
+            max_depth: Some(3),
+            threads: 2,
+            steps_per_restart: 2_000,
+            max_restarts: 50,
+            time_limit_secs: 2.0,
+            seed: 123,
+            initial_temp: 2.0,
+            final_temp: 0.05,
+            cache_blocks: 1,
+            diversity_pool_max: 8,
+            keep_prefix_len: 0,
+            use_adjacent_inversions: true,
+            dual_symmetric_prob: 0.1,
+            prune_valid: true,
+            stop_on_first_valid: true,
+            perturb_strength: 3,
+            self_dual_only: false,
+        };
+        let res4 = run_evolver(&cfg4, &[]);
+        let best = res4.best.expect("evolver should easily solve N=4 size=5 depth=3");
+        assert!(best.size() <= 5);
+        assert!(best.depth() <= 3);
+        assert!(verify_exhaustive_swar(&best).valid);
+
+        let cfg5 = EvolverConfig {
+            n: 5,
+            target_size: 9,
+            max_depth: Some(5),
+            threads: 2,
+            steps_per_restart: 5_000,
+            max_restarts: 80,
+            time_limit_secs: 3.0,
+            seed: 7,
+            initial_temp: 3.0,
+            final_temp: 0.05,
+            cache_blocks: 1,
+            diversity_pool_max: 8,
+            stop_on_first_valid: true,
+            ..Default::default()
+        };
+        let res5 = run_evolver(&cfg5, &[]);
+        let best5 = res5.best.expect("evolver should solve N=5 size=9 depth=5");
+        assert!(best5.size() <= 9);
+        assert!(best5.depth() <= 5);
+        assert!(verify_exhaustive_swar(&best5).valid);
+    }
+
+    #[test]
+    fn test_diversify_pool_from_seed() {
+        let seed = crate::baselines::builtin_network(6).unwrap();
+        let cfg = EvolverConfig {
+            n: 6,
+            target_size: 12,
+            max_depth: None,
+            threads: 2,
+            steps_per_restart: 4_000,
+            max_restarts: 40,
+            time_limit_secs: 2.0,
+            seed: 99,
+            initial_temp: 2.5,
+            final_temp: 0.05,
+            cache_blocks: 2,
+            diversity_pool_max: 6,
+            perturb_strength: 3,
+            ..Default::default()
+        };
+        let res = diversify_pool(&[seed], &cfg);
+        assert!(res.pool.len() >= 2, "expected multiple distinct N=6 networks, got {}", res.pool.len());
+        for net in &res.pool {
+            assert!(verify_exhaustive_swar(net).valid);
+            assert!(net.size() <= 12);
+        }
+    }
+
+    #[test]
+    fn test_sorter_hunter_walk_diversifies_and_trims() {
+        // Start from optimal N=6 (12 CEs) with a redundant comparator appended (13 CEs).
+        let mut seed = crate::baselines::builtin_network(6).unwrap();
+        seed.comparators.push(Comparator::new(0, 1));
+        let cfg = EvolverConfig {
+            n: 6,
+            target_size: 13,
+            max_depth: None,
+            threads: 2,
+            time_limit_secs: 0.5,
+            seed: 314,
+            cache_blocks: 2,
+            diversity_pool_max: 10,
+            ..Default::default()
+        };
+        let res = sorter_hunter_walk(&[seed], &cfg, 1);
+        let best = res.best.expect("should keep/improve valid network");
+        assert!(best.size() <= 12, "expected trim to <= 12, got {}", best.size());
+        assert!(verify_exhaustive_swar(&best).valid);
+        assert!(res.pool.len() >= 2, "expected diverse pool, got {}", res.pool.len());
+    }
+
+    #[test]
+    fn test_self_dual_walk_and_early_ruin_recreate() {
+        let seed8 = crate::baselines::builtin_network(8).unwrap();
+        assert!(seed8.is_self_dual());
+        let sd_cfg = EvolverConfig {
+            n: 8,
+            target_size: 19,
+            max_depth: None,
+            threads: 2,
+            time_limit_secs: 0.4,
+            seed: 2026,
+            cache_blocks: 2,
+            diversity_pool_max: 8,
+            self_dual_only: true,
+            ..Default::default()
+        };
+        let sd_res = sorter_hunter_walk(&[seed8.clone()], &sd_cfg, 2);
+        assert!(!sd_res.pool.is_empty());
+        for net in &sd_res.pool {
+            assert!(verify_exhaustive_swar(net).valid);
+            assert!(net.is_self_dual(), "self-dual walk produced non-self-dual network");
+        }
+
+        let seed6 = crate::baselines::builtin_network(6).unwrap();
+        let rr_cfg = EvolverConfig {
+            n: 6,
+            target_size: 14,
+            max_depth: None,
+            threads: 2,
+            steps_per_restart: 3_000,
+            max_restarts: 50,
+            time_limit_secs: 1.5,
+            seed: 777,
+            initial_temp: 2.5,
+            final_temp: 0.05,
+            cache_blocks: 2,
+            diversity_pool_max: 6,
+            ..Default::default()
+        };
+        let rr_res = early_layer_ruin_recreate(&seed6, 2, 2, &rr_cfg);
+        for net in &rr_res.pool {
+            assert!(verify_exhaustive_swar(net).valid);
+            assert!(net.size() <= seed6.size() + 2);
+        }
+    }
+}

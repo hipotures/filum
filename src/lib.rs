@@ -1,0 +1,10 @@
+//! Pure-Rust sorting network research engine powered by `nodus`.
+
+pub mod baselines;
+pub mod cegar_sat;
+pub mod evolver;
+pub mod lns_sat;
+pub mod network;
+pub mod sat_common;
+pub mod telemetry;
+pub mod verifier;
