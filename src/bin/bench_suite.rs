@@ -24,9 +24,11 @@ use sortnet::baselines::{BaselineEntry, load_baselines_dir};
 use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
 use sortnet::evolver::{EvolverConfig, early_layer_ruin_recreate, sorter_hunter_walk};
 use sortnet::lns_sat::{
-    LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry, optimize_window_with_options,
+    LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry, estimate_window_difficulty,
+    optimize_window_with_options,
 };
 use sortnet::network::{Network, compute_layers};
+use sortnet::topology::{CpuTopology, pin_current_thread_to_cpu};
 use sortnet::verifier::{verify_exhaustive_scalar, verify_exhaustive_swar_comparators};
 
 // ---------------------------------------------------------------------------
@@ -437,9 +439,9 @@ fn mode_mask(mode: &str) -> Option<&'static str> {
     match mode {
         "seq" => None,
         "1t" => Some("0"),
-        "8t-ccd0" | "ccd0-8t" => Some("0-7"),
-        "8t-ccd1" | "ccd1-8t" => Some("8-15"),
-        "16t-phys" | "flat16" | "dual16" => Some("0-15"),
+        "8t-ccd0" | "ccd0-8t" | "ccd0-8t-lpt" | "ccd0-8t-2stage" => Some("0-7"),
+        "8t-ccd1" | "ccd1-8t" | "ccd1-8t-lpt" | "ccd1-8t-2stage" => Some("8-15"),
+        "16t-phys" | "flat16" | "flat16-lpt" | "flat16-2stage" | "dual16" => Some("0-15"),
         _ => None,
     }
 }
@@ -497,27 +499,69 @@ fn run_s1(
             rows.push(r);
         }
     } else {
-        let workers = match mode {
-            "flat16" | "dual16" | "16t-phys" => 16usize,
-            "ccd0-8t" | "8t-ccd0" | "ccd1-8t" | "8t-ccd1" => 8usize,
-            "1t" => 1usize,
-            other => return Err(format!("unsupported S1 mode: {other}")),
-        };
+        let topo = CpuTopology::detect();
+        let (workers, use_lpt, stage2_escalate, pin_cpus): (usize, bool, bool, Vec<usize>) =
+            match mode {
+                "flat16" => (16, false, false, topo.all_physical()),
+                "flat16-lpt" => (16, true, false, topo.all_physical()),
+                "flat16-2stage" => (16, true, true, topo.all_physical()),
+                "dual16" => (16, true, false, topo.all_physical()),
+                "ccd0-8t" | "8t-ccd0" => (8, false, false, topo.ccd0_physical().to_vec()),
+                "ccd0-8t-lpt" => (8, true, false, topo.ccd0_physical().to_vec()),
+                "ccd0-8t-2stage" => (8, true, true, topo.ccd0_physical().to_vec()),
+                "ccd1-8t" | "8t-ccd1" => (8, false, false, topo.ccd1_physical().to_vec()),
+                "ccd1-8t-lpt" => (8, true, false, topo.ccd1_physical().to_vec()),
+                "ccd1-8t-2stage" => (8, true, true, topo.ccd1_physical().to_vec()),
+                "16t-phys" => (16, true, false, topo.all_physical()),
+                "1t" => (1, false, false, vec![0]),
+                other => return Err(format!("unsupported S1 mode: {other}")),
+            };
         let port_threads = if mode == "dual16" { 2usize } else { 1usize };
         let rt_ms = if mode == "dual16" {
             round_timeout_ms
         } else {
             window_timeout_ms
         };
-        let next_idx = Arc::new(AtomicUsize::new(0));
+        let mut order: Vec<usize> = (0..windows.len()).collect();
+        if use_lpt {
+            order.sort_by(|&a, &b| {
+                let wa = &windows[a];
+                let wb = &windows[b];
+                let na = &find_baseline(catalog, wa.target).network;
+                let nb = &find_baseline(catalog, wb.target).network;
+                let ga = WindowGeometry::LayerSlice {
+                    start_layer: wa.start_layer,
+                    num_layers: wa.num_layers,
+                };
+                let gb = WindowGeometry::LayerSlice {
+                    start_layer: wb.start_layer,
+                    num_layers: wb.num_layers,
+                };
+                let da = estimate_window_difficulty(na, &ga, wa.extra_layers);
+                let db = estimate_window_difficulty(nb, &gb, wb.extra_layers);
+                db.cmp(&da).then_with(|| a.cmp(&b))
+            });
+        }
+        let next_pos = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let order = Arc::new(order);
         let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let next_idx = Arc::clone(&next_idx);
+        let mut worker_done_ms: Vec<f64> = Vec::with_capacity(workers);
+        for wid in 0..workers {
+            let next_pos = Arc::clone(&next_pos);
             let stop = Arc::clone(&stop);
+            let order = Arc::clone(&order);
             let wins = windows.clone();
             let cat = catalog.to_vec();
-            handles.push(thread::spawn(move || -> Result<Vec<S1Row>, String> {
+            let cpu_id = if !pin_cpus.is_empty() {
+                Some(pin_cpus[wid % pin_cpus.len()])
+            } else {
+                None
+            };
+            handles.push(thread::spawn(move || -> Result<(Vec<S1Row>, f64), String> {
+                if let Some(c) = cpu_id {
+                    pin_current_thread_to_cpu(c);
+                }
                 let mut local = Vec::new();
                 loop {
                     if stop.load(Ordering::Relaxed) {
@@ -529,19 +573,52 @@ fn run_s1(
                         stop.store(true, Ordering::Relaxed);
                         break;
                     }
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if i >= wins.len() {
+                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                    if pos >= order.len() {
                         break;
                     }
+                    let i = order[pos];
                     let r = run_single_s1(&wins[i], &cat, window_timeout_ms, rt_ms, port_threads)?;
                     local.push(r);
                 }
-                Ok(local)
+                let done_ms = wall_t0.elapsed().as_secs_f64() * 1000.0;
+                Ok((local, done_ms))
             }));
         }
         for h in handles {
-            let local = h.join().map_err(|_| "S1 worker panicked".to_string())??;
+            let (local, done_ms) = h.join().map_err(|_| "S1 worker panicked".to_string())??;
+            worker_done_ms.push(done_ms);
             rows.extend(local);
+        }
+        let stage1_end_ms = wall_t0.elapsed().as_secs_f64() * 1000.0;
+        let idle_tail_ms: f64 = worker_done_ms
+            .iter()
+            .map(|&d| (stage1_end_ms - d).max(0.0))
+            .sum();
+        if let Some(first) = rows.first_mut() {
+            first.t_barrier_idle_ms += idle_tail_ms;
+        }
+        // Optional Stage-2 escalation: ONLY for Stage-1 TIMEOUT rows, using full CCD/phys portfolio!
+        if stage2_escalate {
+            let s2_threads = match mode {
+                "flat16-2stage" => 16usize,
+                _ => 8usize,
+            };
+            let to_indices: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.status == "TIMEOUT")
+                .map(|(ri, _)| ri)
+                .collect();
+            for ri in to_indices {
+                let widx = rows[ri].idx;
+                let w = &windows[widx];
+                let prev_wall = rows[ri].wall_ms;
+                let mut r2 =
+                    run_single_s1(w, catalog, window_timeout_ms, round_timeout_ms, s2_threads)?;
+                r2.wall_ms += prev_wall;
+                rows[ri] = r2;
+            }
         }
     }
 

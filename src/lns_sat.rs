@@ -18,6 +18,8 @@
 //! - Hybrid CEGAR via `nodus`: 1T incremental Solver -> multi-thread `PortfolioSolver` escalation.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nodus::{Lit, PinMode, SolveBudget, SolveStatus, SolverConfig};
@@ -32,6 +34,7 @@ use crate::sat_common::{
     encode_fixed_suffix_and_assert_sorted, encode_passthrough_guarded_signal, mirror_comparator,
     propagate_fixed_u32, select_diverse_vectors,
 };
+use crate::topology::{CpuTopology, SchedMode, ScopedAffinity, pin_current_thread_to_cpu};
 use crate::verifier::{collect_failing_inputs_diverse, verify_exhaustive_swar_comparators};
 
 /// Geometry of the extracted window `M` inside `P o M o S`.
@@ -1590,4 +1593,344 @@ pub fn sweep_windows(
 /// Re-exports original window depth helper for callers inspecting `ExtractedWindow`.
 pub fn window_orig_depth(n: usize, comps: &[Comparator]) -> usize {
     compute_depth(n, comps)
+}
+
+/// One scheduled SAT-LNS window item for [`run_lns_batch`].
+#[derive(Clone, Debug)]
+pub struct LnsWorkItem {
+    pub orig_index: usize,
+    pub geom: WindowGeometry,
+    pub extra_layers: usize,
+    pub self_dual: bool,
+    pub seed: u64,
+    /// Higher values execute earlier under LPT (Longest Processing Time first) scheduling.
+    pub priority_hint: u64,
+}
+
+/// Deterministic LPT difficulty heuristic: earlier windows (larger `O(P)`) and wider spans
+/// are scheduled first so fast late windows fill the tail and eliminate straggler barriers.
+pub fn estimate_window_difficulty(net: &Network, geom: &WindowGeometry, extra_layers: usize) -> u64 {
+    let depth = net.depth();
+    let total = net.size();
+    match geom {
+        WindowGeometry::LayerSlice {
+            start_layer,
+            num_layers,
+        } => {
+            let earliness = depth.saturating_sub(*start_layer) as u64;
+            let span = num_layers.saturating_add(extra_layers) as u64;
+            earliness * 1024 + span * 64 + net.n as u64
+        }
+        WindowGeometry::ComparatorSlice { start, len } => {
+            let earliness = total.saturating_sub(*start) as u64;
+            earliness * 256 + (*len as u64) * 64 + net.n as u64
+        }
+        WindowGeometry::WireSubset {
+            start_layer,
+            end_layer,
+            wires,
+        } => {
+            let earliness = depth.saturating_sub(*start_layer) as u64;
+            let span = end_layer
+                .saturating_sub(*start_layer)
+                .saturating_add(extra_layers) as u64;
+            earliness * 1024 + span * 64 + wires.len() as u64
+        }
+    }
+}
+
+/// Configuration for parallel LPT work-stealing SAT-LNS with optional Stage-2 portfolio escalation.
+#[derive(Clone, Debug)]
+pub struct LnsBatchConfig {
+    pub sched: SchedMode,
+    /// Number of Stage-1 concurrent 1T incremental workers (`0` = auto from `sched.sat_cpus`).
+    pub sat_workers: usize,
+    /// Per-window timeout for Stage-1 pure 1T incremental solve (`None` = `base_cfg.window_timeout_ms`).
+    pub stage1_timeout_ms: Option<u64>,
+    /// If true, windows timing out in Stage 1 escalate to a Stage-2 multi-thread portfolio solve.
+    pub stage2_escalate: bool,
+    /// Portfolio threads for Stage 2 (`0` = auto from `sched.sat_cpus`).
+    pub stage2_threads: usize,
+    /// Per-window timeout for Stage-2 portfolio solve (`None` = `base_cfg.window_timeout_ms`).
+    pub stage2_timeout_ms: Option<u64>,
+    /// Sort windows Longest-Processing-Time first (earliest/widest windows first).
+    pub lpt_sort: bool,
+    /// Stop stealing new Stage-1 items once any worker finds an `Improved` or `Neutral` network.
+    pub stop_on_first_hit: bool,
+    pub base_cfg: LnsConfig,
+}
+
+impl Default for LnsBatchConfig {
+    fn default() -> Self {
+        Self {
+            sched: SchedMode::Flat16,
+            sat_workers: 0,
+            stage1_timeout_ms: None,
+            stage2_escalate: true,
+            stage2_threads: 0,
+            stage2_timeout_ms: None,
+            lpt_sort: true,
+            stop_on_first_hit: false,
+            base_cfg: LnsConfig::default(),
+        }
+    }
+}
+
+/// Result of a parallel LPT work-stealing SAT-LNS batch run.
+#[derive(Clone, Debug)]
+pub struct LnsBatchResult {
+    /// Results aligned 1:1 with the input `items` order (`orig_index`).
+    pub results: Vec<LnsResult>,
+    pub wall_ms: f64,
+    pub stage1_wall_ms: f64,
+    pub stage2_wall_ms: f64,
+    /// Sum of `(max_worker_finish_ms - worker_finish_ms)` across Stage-1 workers.
+    pub barrier_idle_ms: f64,
+    pub stage1_unsat: usize,
+    pub stage1_timeouts: usize,
+    pub stage2_attempted: usize,
+    pub stage2_unsat: usize,
+    pub stage2_improved: usize,
+    pub sat_cpus_used: Vec<usize>,
+}
+
+fn skipped_result(net: &Network) -> LnsResult {
+    LnsResult {
+        status: LnsStatus::Skipped,
+        network: None,
+        old_size: net.size(),
+        new_size: net.size(),
+        old_depth: net.depth(),
+        new_depth: net.depth(),
+        window_k: 0,
+        active_wires: 0,
+        op_size: 0,
+        failing_ps_count: 0,
+        final_test_count: 0,
+        telemetry: SatTelemetry::default(),
+    }
+}
+
+/// Runs a batch of SAT-LNS windows using a wait-free global LPT work-stealing queue across
+/// CCD-pinned 1T incremental workers (Stage 1), followed by optional multi-thread `PortfolioSolver`
+/// escalation (Stage 2) strictly for Stage-1 timeouts.
+pub fn run_lns_batch(
+    net: &Network,
+    items: &[LnsWorkItem],
+    cfg: &LnsBatchConfig,
+    external_stop: Option<Arc<AtomicBool>>,
+) -> LnsBatchResult {
+    let t_all = Instant::now();
+    let topo = CpuTopology::detect();
+    let sat_cpus = cfg.sched.sat_cpus(&topo);
+    let n_items = items.len();
+    if n_items == 0 {
+        return LnsBatchResult {
+            results: Vec::new(),
+            wall_ms: 0.0,
+            stage1_wall_ms: 0.0,
+            stage2_wall_ms: 0.0,
+            barrier_idle_ms: 0.0,
+            stage1_unsat: 0,
+            stage1_timeouts: 0,
+            stage2_attempted: 0,
+            stage2_unsat: 0,
+            stage2_improved: 0,
+            sat_cpus_used: sat_cpus,
+        };
+    }
+
+    let max_avail = sat_cpus.len().max(1);
+    let n_workers = if cfg.sat_workers == 0 {
+        max_avail.min(n_items)
+    } else {
+        cfg.sat_workers.max(1).min(n_items)
+    };
+    let s1_timeout_ms = cfg.stage1_timeout_ms.unwrap_or(cfg.base_cfg.window_timeout_ms);
+    let s2_timeout_ms = cfg.stage2_timeout_ms.unwrap_or(cfg.base_cfg.window_timeout_ms);
+    let s2_threads = if cfg.stage2_threads == 0 {
+        max_avail
+    } else {
+        cfg.stage2_threads.max(1)
+    };
+
+    // Build LPT execution order without mutating input ordering.
+    let mut order: Vec<usize> = (0..n_items).collect();
+    if cfg.lpt_sort {
+        order.sort_by(|&a, &b| {
+            items[b]
+                .priority_hint
+                .cmp(&items[a].priority_hint)
+                .then_with(|| items[a].orig_index.cmp(&items[b].orig_index))
+        });
+    }
+
+    let slots: Vec<Mutex<Option<LnsResult>>> = (0..n_items).map(|_| Mutex::new(None)).collect();
+    let worker_finish: Vec<Mutex<f64>> = (0..n_workers).map(|_| Mutex::new(0.0)).collect();
+    let next_pos = AtomicUsize::new(0);
+    let local_stop = AtomicBool::new(false);
+
+    // Stage 1: wait-free global work-stealing across pinned 1T incremental workers.
+    let t_s1 = Instant::now();
+    std::thread::scope(|scope| {
+        for tid in 0..n_workers {
+            let cpu = if !sat_cpus.is_empty() {
+                Some(sat_cpus[tid % sat_cpus.len()])
+            } else {
+                None
+            };
+            let order_ref = &order;
+            let slots_ref = &slots;
+            let finish_ref = &worker_finish;
+            let next_ref = &next_pos;
+            let stop_ref = &local_stop;
+            let ext_stop_ref = external_stop.as_deref();
+            let base_cfg = &cfg.base_cfg;
+            let stop_on_hit = cfg.stop_on_first_hit;
+
+            scope.spawn(move || {
+                if let Some(c) = cpu {
+                    pin_current_thread_to_cpu(c);
+                }
+                loop {
+                    if stop_ref.load(Ordering::Relaxed)
+                        || ext_stop_ref.is_some_and(|f| f.load(Ordering::Relaxed))
+                    {
+                        break;
+                    }
+                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if pos >= order_ref.len() {
+                        break;
+                    }
+                    let idx = order_ref[pos];
+                    let item = &items[idx];
+                    let mut wcfg = base_cfg.clone();
+                    wcfg.seed = item.seed;
+                    wcfg.portfolio_threads = 1;
+                    wcfg.portfolio_pin = PinMode::Off;
+                    wcfg.window_timeout_ms = s1_timeout_ms;
+                    wcfg.round_timeout_ms = s1_timeout_ms;
+                    wcfg.portfolio_timeout_ms = s1_timeout_ms;
+
+                    let res = optimize_window_with_options(
+                        net,
+                        &item.geom,
+                        &wcfg,
+                        item.extra_layers,
+                        item.self_dual,
+                    );
+                    let is_hit = matches!(res.status, LnsStatus::Improved | LnsStatus::Neutral);
+                    *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    if stop_on_hit && is_hit {
+                        stop_ref.store(true, Ordering::Release);
+                    }
+                }
+                let fin_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+                *finish_ref[tid].lock().unwrap_or_else(|e| e.into_inner()) = fin_ms;
+            });
+        }
+    });
+    let stage1_wall_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+
+    let mut max_fin = 0.0f64;
+    let mut fin_times = Vec::with_capacity(n_workers);
+    for m in &worker_finish {
+        let f = *m.lock().unwrap_or_else(|e| e.into_inner());
+        if f > max_fin {
+            max_fin = f;
+        }
+        fin_times.push(f);
+    }
+    let barrier_idle_ms: f64 = fin_times.iter().map(|&f| (max_fin - f).max(0.0)).sum();
+
+    let mut results: Vec<LnsResult> = Vec::with_capacity(n_items);
+    let mut stage1_unsat = 0usize;
+    let mut stage1_timeouts = 0usize;
+    let mut to_escalate: Vec<usize> = Vec::new();
+    for (idx, m) in slots.into_iter().enumerate() {
+        let res = m
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|| skipped_result(net));
+        match res.status {
+            LnsStatus::Unsat => stage1_unsat += 1,
+            LnsStatus::Timeout => {
+                stage1_timeouts += 1;
+                to_escalate.push(idx);
+            }
+            _ => {}
+        }
+        results.push(res);
+    }
+
+    // Stage 2: escalate strictly the Stage-1 timeout windows to a multi-thread portfolio.
+    let mut stage2_attempted = 0usize;
+    let mut stage2_unsat = 0usize;
+    let mut stage2_improved = 0usize;
+    let stage2_wall_ms = if cfg.stage2_escalate
+        && s2_threads > 1
+        && !to_escalate.is_empty()
+        && !local_stop.load(Ordering::Relaxed)
+        && !external_stop.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        let t_s2 = Instant::now();
+        let pin = cfg.sched.portfolio_pin();
+        let _aff_guard = if matches!(cfg.sched, SchedMode::Ccd1_8t) && !sat_cpus.is_empty() {
+            Some(ScopedAffinity::new(&sat_cpus))
+        } else {
+            None
+        };
+        for idx in to_escalate {
+            if external_stop.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                break;
+            }
+            let item = &items[idx];
+            let mut wcfg = cfg.base_cfg.clone();
+            wcfg.seed = item.seed.wrapping_add(0x52_54_0001);
+            wcfg.portfolio_threads = s2_threads;
+            wcfg.portfolio_pin = pin;
+            wcfg.window_timeout_ms = s2_timeout_ms;
+            wcfg.portfolio_timeout_ms = s2_timeout_ms;
+            // Enter portfolio escalation quickly since Stage 1 already proved 1T timed out.
+            wcfg.round_timeout_ms = cfg.base_cfg.round_timeout_ms.min(s2_timeout_ms.max(1));
+
+            let mut s2_res = optimize_window_with_options(
+                net,
+                &item.geom,
+                &wcfg,
+                item.extra_layers,
+                item.self_dual,
+            );
+            stage2_attempted += 1;
+            if s2_res.status == LnsStatus::Unsat {
+                stage2_unsat += 1;
+            } else if matches!(s2_res.status, LnsStatus::Improved | LnsStatus::Neutral) {
+                stage2_improved += 1;
+            }
+            s2_res.telemetry.escalated_to_portfolio = true;
+            results[idx] = s2_res;
+            if cfg.stop_on_first_hit
+                && matches!(results[idx].status, LnsStatus::Improved | LnsStatus::Neutral)
+            {
+                break;
+            }
+        }
+        t_s2.elapsed().as_secs_f64() * 1000.0
+    } else {
+        0.0
+    };
+
+    LnsBatchResult {
+        results,
+        wall_ms: t_all.elapsed().as_secs_f64() * 1000.0,
+        stage1_wall_ms,
+        stage2_wall_ms,
+        barrier_idle_ms,
+        stage1_unsat,
+        stage1_timeouts,
+        stage2_attempted,
+        stage2_unsat,
+        stage2_improved,
+        sat_cpus_used: sat_cpus,
+    }
 }

@@ -7,4 +7,5 @@ pub mod lns_sat;
 pub mod network;
 pub mod sat_common;
 pub mod telemetry;
+pub mod topology;
 pub mod verifier;

@@ -24,11 +24,13 @@ use sortnet::baselines::{BaselineEntry, load_known_best_json, load_network_file}
 use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
 use sortnet::evolver::{EvolverConfig, early_layer_ruin_recreate, sorter_hunter_walk};
 use sortnet::lns_sat::{
-    LnsConfig, LnsMode, LnsResult, LnsStatus, WindowEncoding, WindowGeometry,
-    generate_comparator_windows, generate_layer_windows, generate_wire_subset_windows,
-    optimize_window, optimize_window_with_extra_layers, optimize_window_with_options,
+    LnsBatchConfig, LnsConfig, LnsMode, LnsResult, LnsStatus, LnsWorkItem, WindowEncoding,
+    WindowGeometry, estimate_window_difficulty, generate_comparator_windows,
+    generate_layer_windows, generate_wire_subset_windows, optimize_window,
+    optimize_window_with_extra_layers, optimize_window_with_options, run_lns_batch,
 };
 use sortnet::network::{Comparator, Network, compute_depth};
+use sortnet::topology::{CpuTopology, SchedMode, ScopedAffinity};
 use sortnet::telemetry::{
     A2Control, A2Runtime, A2_EXIT_STOPPED, ConfigRow, DEFAULT_PUBLISH_CADENCE_SECS, EventRow,
     EvolverSample, MeasurementPayload, MeasurementStatus, ProgressPoint, SatWindowSample,
@@ -2673,10 +2675,118 @@ fn cmd_lrat_rerun(args: &[String]) {
     println!("LRAT RERUN SUMMARY: verified={verified} unverified_unsat={failed}");
 }
 
+fn cmd_topo() {
+    let topo = CpuTopology::detect();
+    println!("{}", topo.summary());
+    println!("ccd0_physical={:?}", topo.ccd0_physical());
+    println!("ccd1_physical={:?}", topo.ccd1_physical());
+    println!("all_physical={:?}", topo.all_physical());
+}
+
+fn cmd_batch_lns(args: &[String]) {
+    let target_id = parse_flag_value(args, "--target").unwrap_or_else(|| "N17L71D12".to_string());
+    let sched_str = parse_flag_value(args, "--sched").unwrap_or_else(|| "flat16".to_string());
+    let sched = SchedMode::parse(&sched_str).unwrap_or_else(|| {
+        eprintln!("unknown --sched '{sched_str}'");
+        process::exit(2);
+    });
+    let stage1_ms = parse_flag_value(args, "--stage1-ms").and_then(|s| s.parse::<u64>().ok());
+    let stage2_ms = parse_flag_value(args, "--stage2-ms").and_then(|s| s.parse::<u64>().ok());
+    let win_ms = parse_flag_value(args, "--win-timeout-ms")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(5_000);
+    let lpt_sort = !has_flag(args, "--no-lpt");
+    let stage2_escalate = !has_flag(args, "--no-escalate");
+
+    let catalog = load_catalog();
+    let entry = find_baseline(&catalog, &target_id);
+    let net = &entry.network;
+    let max_depth = target_depth_constraint(&entry.id);
+    let wins = build_lns_windows(net, 0, 14, true, true, max_depth.is_none());
+    let items: Vec<LnsWorkItem> = wins
+        .iter()
+        .enumerate()
+        .map(|(idx, (geom, extra))| LnsWorkItem {
+            orig_index: idx,
+            geom: geom.clone(),
+            extra_layers: *extra,
+            self_dual: false,
+            seed: 0xB47C_0000u64.wrapping_add(idx as u64 * 97),
+            priority_hint: estimate_window_difficulty(net, geom, *extra),
+        })
+        .collect();
+
+    let bcfg = LnsBatchConfig {
+        sched,
+        sat_workers: 0,
+        stage1_timeout_ms: stage1_ms,
+        stage2_escalate,
+        stage2_threads: 0,
+        stage2_timeout_ms: stage2_ms,
+        lpt_sort,
+        stop_on_first_hit: false,
+        base_cfg: LnsConfig {
+            mode: LnsMode::ReduceSize { target_drop: 1 },
+            encoding: WindowEncoding::Layer,
+            max_depth_limit: max_depth,
+            initial_seeds: 32,
+            batch_size: 16,
+            max_cegar_rounds: 30,
+            round_timeout_ms: 1_500,
+            portfolio_threads: 16,
+            portfolio_pin: sched.portfolio_pin(),
+            portfolio_timeout_ms: win_ms,
+            window_timeout_ms: win_ms,
+            use_sym_break: true,
+            seed: 0xB47C_0000,
+            ..Default::default()
+        },
+    };
+    let br = run_lns_batch(net, &items, &bcfg, None);
+    let unsat = br.results.iter().filter(|r| r.status == LnsStatus::Unsat).count();
+    let timeout = br.results.iter().filter(|r| r.status == LnsStatus::Timeout).count();
+    let improved = br.results.iter().filter(|r| r.status == LnsStatus::Improved).count();
+    println!(
+        "batch-lns target={target_id} sched={} cpus={:?} windows={} wall={:.1}ms (s1={:.1}ms s2={:.1}ms bar_idle={:.1}ms) unsat={unsat} to={timeout} imp={improved} s1_to={} s2_att={}",
+        sched.as_str(),
+        br.sat_cpus_used,
+        items.len(),
+        br.wall_ms,
+        br.stage1_wall_ms,
+        br.stage2_wall_ms,
+        br.barrier_idle_ms,
+        br.stage1_timeouts,
+        br.stage2_attempted,
+    );
+    if sched == SchedMode::SplitCcd {
+        let topo = CpuTopology::detect();
+        let ev_cpus = sched.evolver_cpus(&topo);
+        let _aff = ScopedAffinity::new(&ev_cpus);
+        let ecfg = EvolverConfig {
+            n: net.n,
+            target_size: net.size(),
+            max_depth,
+            threads: ev_cpus.len().max(1),
+            time_limit_secs: 1.0,
+            seed: 0x5917_CC01,
+            diversity_pool_max: 8,
+            prune_valid: true,
+            stop_on_first_valid: false,
+            ..Default::default()
+        };
+        let eres = sorter_hunter_walk(std::slice::from_ref(net), &ecfg, 2);
+        println!(
+            "split-ccd evolver smoke: steps={} pool={}",
+            eres.stats.total_steps,
+            eres.pool.len()
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: campaign <bench|audit|probe-lns|smoke-w3|stage2|wave3|stage3|stage3-full|lrat-rerun> [options]");
+        eprintln!("usage: campaign <bench|audit|probe-lns|smoke-w3|stage2|wave3|stage3|stage3-full|lrat-rerun|topo|batch-lns> [options]");
         process::exit(2);
     }
     match args[0].as_str() {
@@ -2689,6 +2799,8 @@ fn main() {
         "stage3" => cmd_stage3(&args[1..]),
         "stage3-full" => cmd_stage3_full(&args[1..]),
         "lrat-rerun" => cmd_lrat_rerun(&args[1..]),
+        "topo" => cmd_topo(),
+        "batch-lns" => cmd_batch_lns(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
             process::exit(2);

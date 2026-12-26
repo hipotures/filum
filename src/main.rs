@@ -13,10 +13,16 @@ use sortnet::baselines::{load_baselines_dir, load_network_file};
 use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
 use sortnet::evolver::{EvolverConfig, run_evolver, sorter_hunter_walk};
 use sortnet::lns_sat::{
-    LnsConfig, LnsMode, LnsStatus, WindowEncoding, generate_comparator_windows,
-    generate_layer_windows, generate_wire_subset_windows, sweep_windows,
+    LnsBatchConfig, LnsConfig, LnsMode, LnsStatus, LnsWorkItem, WindowEncoding,
+    estimate_window_difficulty, generate_comparator_windows, generate_layer_windows,
+    generate_wire_subset_windows, run_lns_batch, sweep_windows,
 };
 use sortnet::network::Network;
+use sortnet::topology::{CpuTopology, SchedMode, ScopedAffinity};
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use sortnet::telemetry::{
     A2_EXIT_STOPPED, A2Control, A2Runtime, ConfigRow, EventRow, EvolverSample,
     MeasurementPayload, MeasurementStatus, ProgressPoint, SatWindowSample, ScoreboardRow,
@@ -44,12 +50,14 @@ fn usage() -> ! {
               [--band-wires M] [--layer-span L] [--mode reduce|neutral|depth] [--drop K]
               [--max-depth D] [--encoding auto|slot|layer] [--threads T] [--round-ms MS]
               [--portfolio-ms MS] [--window-ms MS] [--seeds K] [--batch K] [--rng-seed U64]
-              [--out PATH]
+              [--sched flat16|ccd0-8t|ccd1-8t|dual16|split-ccd] [--stage1-ms MS] [--stage2-ms MS]
+              [--no-lpt] [--no-escalate] [--out PATH]
   sortnet cegar --n <N> --depth <D> [--max-size S] [--prefix none|first|green]
                 [--dual-sym] [--no-endgame] [--threads T] [--round-ms MS]
                 [--portfolio-ms MS] [--total-ms MS] [--seeds K] [--batch K]
                 [--certify-dir DIR] [--rng-seed U64] [--out PATH]
   sortnet calibrate [--certify-dir DIR]
+  sortnet topo
   sortnet visualis-smoke --spool <DIR> [--experiment-id ID]"
     );
     process::exit(2);
@@ -644,6 +652,16 @@ fn cmd_lns(args: &[String]) {
     let seed = parse_flag_value(args, "--rng-seed")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0x5A71_1450_BEEF_CAFE);
+    let sched_opt = parse_flag_value(args, "--sched").map(|s| {
+        SchedMode::parse(&s).unwrap_or_else(|| {
+            eprintln!("unknown --sched '{s}' (expected flat16|ccd0-8t|ccd1-8t|dual16|split-ccd)");
+            process::exit(2);
+        })
+    });
+    let stage1_ms = parse_flag_value(args, "--stage1-ms").and_then(|s| s.parse::<u64>().ok());
+    let stage2_ms = parse_flag_value(args, "--stage2-ms").and_then(|s| s.parse::<u64>().ok());
+    let lpt_sort = !has_flag(args, "--no-lpt");
+    let stage2_escalate = !has_flag(args, "--no-escalate");
     let out_path = parse_flag_value(args, "--out").map(PathBuf::from);
 
     let mode = match mode_name.as_str() {
@@ -699,7 +717,163 @@ fn cmd_lns(args: &[String]) {
     check_a2_or_exit(&a2, &mut telemetry, "lns");
 
     let t0 = Instant::now();
-    let (status, maybe_net, results) = sweep_windows(&net, &windows, &cfg);
+    let (status, maybe_net, results) = if let Some(sched) = sched_opt {
+        let items: Vec<LnsWorkItem> = windows
+            .iter()
+            .enumerate()
+            .map(|(idx, geom)| LnsWorkItem {
+                orig_index: idx,
+                geom: geom.clone(),
+                extra_layers: 0,
+                self_dual: false,
+                seed: cfg.seed.wrapping_add(idx as u64 * 0x9E37_79B9),
+                priority_hint: estimate_window_difficulty(&net, geom, 0),
+            })
+            .collect();
+        if sched == SchedMode::SplitCcd {
+            // Heterogeneous split-ccd: CCD1 (high-clock) runs SWAR evolver continuously,
+            // pushing deduplicated fresh valid networks into CCD0's live LNS queue.
+            let topo = CpuTopology::detect();
+            let ev_cpus = sched.evolver_cpus(&topo);
+            let stop_ev = Arc::new(AtomicBool::new(false));
+            let queue: Arc<Mutex<VecDeque<Network>>> = Arc::new(Mutex::new(VecDeque::new()));
+            let seen_fp: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+            seen_fp
+                .lock()
+                .unwrap()
+                .insert(net.dual_canonical_fingerprint());
+
+            let ev_stop_c = Arc::clone(&stop_ev);
+            let ev_queue_c = Arc::clone(&queue);
+            let ev_seen_c = Arc::clone(&seen_fp);
+            let ev_seed_net = net.clone();
+            let ev_threads = ev_cpus.len().max(1);
+            let ev_handle = std::thread::spawn(move || {
+                let _aff = ScopedAffinity::new(&ev_cpus);
+                let mut slice_idx = 0u64;
+                while !ev_stop_c.load(Ordering::Relaxed) {
+                    let ecfg = EvolverConfig {
+                        n: ev_seed_net.n,
+                        target_size: ev_seed_net.size(),
+                        max_depth,
+                        threads: ev_threads,
+                        time_limit_secs: 2.0,
+                        seed: seed.wrapping_add(slice_idx.wrapping_mul(7919)),
+                        diversity_pool_max: 16,
+                        prune_valid: true,
+                        stop_on_first_valid: false,
+                        ..Default::default()
+                    };
+                    let eres = sorter_hunter_walk(std::slice::from_ref(&ev_seed_net), &ecfg, 2);
+                    let mut seen = ev_seen_c.lock().unwrap();
+                    let mut q = ev_queue_c.lock().unwrap();
+                    for cand in eres.pool {
+                        if cand.size() <= ev_seed_net.size()
+                            && max_depth.is_none_or(|md| cand.depth() <= md)
+                            && verify_exhaustive_swar(&cand).valid
+                            && seen.insert(cand.dual_canonical_fingerprint())
+                        {
+                            q.push_back(cand);
+                        }
+                    }
+                    slice_idx += 1;
+                    if q.len() >= 16 {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            });
+
+            let bcfg = LnsBatchConfig {
+                sched,
+                sat_workers: 0,
+                stage1_timeout_ms: stage1_ms,
+                stage2_escalate,
+                stage2_threads: 0,
+                stage2_timeout_ms: stage2_ms,
+                lpt_sort,
+                stop_on_first_hit: true,
+                base_cfg: cfg.clone(),
+            };
+            let br = run_lns_batch(&net, &items, &bcfg, None);
+            let mut best_st = if br.results.iter().any(|r| r.status == LnsStatus::Improved) {
+                LnsStatus::Improved
+            } else if br.results.iter().any(|r| r.status == LnsStatus::Neutral) {
+                LnsStatus::Neutral
+            } else if br.results.iter().any(|r| r.status == LnsStatus::Timeout) {
+                LnsStatus::Timeout
+            } else {
+                LnsStatus::Unsat
+            };
+            let mut best_net = br
+                .results
+                .iter()
+                .find(|r| matches!(r.status, LnsStatus::Improved | LnsStatus::Neutral))
+                .and_then(|r| r.network.clone());
+            // Drain any fresh CCD1 basins if CCD0 did not yet improve.
+            if best_st != LnsStatus::Improved {
+                while let Some(fresh) = queue.lock().unwrap().pop_front() {
+                    if fresh.size() < net.size() {
+                        best_st = LnsStatus::Improved;
+                        best_net = Some(fresh);
+                        break;
+                    }
+                }
+            }
+            stop_ev.store(true, Ordering::Release);
+            let _ = ev_handle.join();
+            println!(
+                "sched=split-ccd s1_ms={:.1} s2_ms={:.1} bar_idle_ms={:.1} s1_unsat={} s1_to={} s2_att={}",
+                br.stage1_wall_ms,
+                br.stage2_wall_ms,
+                br.barrier_idle_ms,
+                br.stage1_unsat,
+                br.stage1_timeouts,
+                br.stage2_attempted
+            );
+            (best_st, best_net, br.results)
+        } else {
+            let bcfg = LnsBatchConfig {
+                sched,
+                sat_workers: 0,
+                stage1_timeout_ms: stage1_ms,
+                stage2_escalate,
+                stage2_threads: 0,
+                stage2_timeout_ms: stage2_ms,
+                lpt_sort,
+                stop_on_first_hit: true,
+                base_cfg: cfg.clone(),
+            };
+            let br = run_lns_batch(&net, &items, &bcfg, None);
+            let best_st = if br.results.iter().any(|r| r.status == LnsStatus::Improved) {
+                LnsStatus::Improved
+            } else if br.results.iter().any(|r| r.status == LnsStatus::Neutral) {
+                LnsStatus::Neutral
+            } else if br.results.iter().any(|r| r.status == LnsStatus::Timeout) {
+                LnsStatus::Timeout
+            } else {
+                LnsStatus::Unsat
+            };
+            let best_net = br
+                .results
+                .iter()
+                .find(|r| matches!(r.status, LnsStatus::Improved | LnsStatus::Neutral))
+                .and_then(|r| r.network.clone());
+            println!(
+                "sched={} cpus={:?} s1_ms={:.1} s2_ms={:.1} bar_idle_ms={:.1} s1_unsat={} s1_to={} s2_att={}",
+                sched.as_str(),
+                br.sat_cpus_used,
+                br.stage1_wall_ms,
+                br.stage2_wall_ms,
+                br.barrier_idle_ms,
+                br.stage1_unsat,
+                br.stage1_timeouts,
+                br.stage2_attempted
+            );
+            (best_st, best_net, br.results)
+        }
+    } else {
+        sweep_windows(&net, &windows, &cfg)
+    };
     let elapsed = t0.elapsed().as_secs_f64();
     let unsat = results.iter().filter(|r| r.status == LnsStatus::Unsat).count();
     let timeout = results.iter().filter(|r| r.status == LnsStatus::Timeout).count();
@@ -932,6 +1106,14 @@ fn cmd_calibrate(args: &[String]) {
     }
 }
 
+fn cmd_topo() {
+    let topo = CpuTopology::detect();
+    println!("{}", topo.summary());
+    println!("ccd0_physical={:?}", topo.ccd0_physical());
+    println!("ccd1_physical={:?}", topo.ccd1_physical());
+    println!("all_physical={:?}", topo.all_physical());
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -944,6 +1126,7 @@ fn main() {
         "lns" => cmd_lns(&args[1..]),
         "cegar" => cmd_cegar(&args[1..]),
         "calibrate" => cmd_calibrate(&args[1..]),
+        "topo" => cmd_topo(),
         "visualis-smoke" => cmd_visualis_smoke(&args[1..]),
         _ => usage(),
     }
