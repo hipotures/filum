@@ -514,7 +514,7 @@ fn run_s1(
                 "flat16" => (16, false, false, topo.all_physical()),
                 "flat16-lpt" => (16, true, false, topo.all_physical()),
                 "flat16-2stage" => (16, true, true, topo.all_physical()),
-                "dual16" => (16, true, false, topo.all_physical()),
+                "dual16" => (8, true, false, topo.all_physical()),
                 "ccd0-8t" | "8t-ccd0" => (8, false, false, topo.ccd0_physical().to_vec()),
                 "ccd0-8t-lpt" => (8, true, false, topo.ccd0_physical().to_vec()),
                 "ccd0-8t-2stage" => (8, true, true, topo.ccd0_physical().to_vec()),
