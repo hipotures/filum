@@ -1,0 +1,4 @@
+workload,threads,elapsed_s,total_steps,msteps_s,msteps_s_core,full_verifies,valid_found,distinct_valid,basins_s,avg_busy,ccd0_busy,ccd1_busy,stall_pct
+hunter_N18L77D12,8,15.00,3034016,0.2023,0.0253,293487,4550,28,1.867,11.56,3.57,7.99,0.0
+hunter_N20L91D12,8,15.00,581239,0.0387,0.0048,65578,1935,64,4.266,11.57,3.59,7.99,0.0
+ruin_N17L71D12_el3,8,15.00,104771301,6.9843,0.8730,4076,2,2,0.133,11.55,3.57,7.99,0.0

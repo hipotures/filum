@@ -1130,7 +1130,9 @@ pub fn optimize_window_with_options(
     let old_size = net.size();
     let old_depth = net.depth();
 
+    let t_op = Instant::now();
     let Some(win) = extract_window(net, geom, cfg, extra_layers, self_dual) else {
+        telemetry.timers.t_op_extract_ms += t_op.elapsed().as_secs_f64() * 1000.0;
         return LnsResult {
             status: LnsStatus::Skipped,
             network: None,
@@ -1148,6 +1150,7 @@ pub fn optimize_window_with_options(
     };
 
     if win.n > MAX_BITSET_N {
+        telemetry.timers.t_op_extract_ms += t_op.elapsed().as_secs_f64() * 1000.0;
         return LnsResult {
             status: LnsStatus::Skipped,
             network: None,
@@ -1198,14 +1201,17 @@ pub fn optimize_window_with_options(
 
     // Analyze constant wires and dead-on-entry pairs over O(P).
     let (_const_wires, pair_info) = analyze_entry_set(win.n, &op_unsorted, &win.active_wires);
+    telemetry.timers.t_op_extract_ms += t_op.elapsed().as_secs_f64() * 1000.0;
 
     // Quick win: if `P o (fixed gates) o S` is already valid (all of M was redundant!), return immediately!
     if failing_ps.is_empty() && !matches!(cfg.mode, LnsMode::NeutralJump) {
+        let t_ver = Instant::now();
         let mut full = win.prefix.clone();
         full.extend_from_slice(&fixed_mid_and_suffix);
         let ver = verify_exhaustive_swar_comparators(win.n, &full);
         if ver.valid {
             let (candidate, _pruned) = Network::new(win.n, full).prune_redundant();
+            telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
             let new_size = candidate.size();
             let new_depth = candidate.depth();
             let depth_ok = cfg.max_depth_limit.is_none_or(|dl| new_depth <= dl);
@@ -1227,9 +1233,12 @@ pub fn optimize_window_with_options(
                     telemetry,
                 };
             }
+        } else {
+            telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
         }
     }
 
+    let t_cnf0 = Instant::now();
     let mut solver_cfg = SolverConfig::default();
     solver_cfg.seed = cfg.seed;
     solver_cfg.enable_sym_break = false;
@@ -1263,6 +1272,7 @@ pub fn optimize_window_with_options(
             }
         }
     }
+    telemetry.timers.t_cnf_build_ms += t_cnf0.elapsed().as_secs_f64() * 1000.0;
 
     let mut final_status = LnsStatus::Timeout;
     let mut found_net: Option<Network> = None;
@@ -1294,14 +1304,14 @@ pub fn optimize_window_with_options(
                     timeout_ms: Some(cfg.portfolio_timeout_ms.min(rem_ms)),
                     ..SolveBudget::default()
                 };
-                let (pst, pm, pstats, pms) = cnf.solve_portfolio(
+                let (pst, pm, pstats, pinit_ms, psolve_ms) = cnf.solve_portfolio_timed(
                     cfg.portfolio_threads,
                     cfg.portfolio_pin,
                     cfg.use_sym_break,
                     cfg.seed.wrapping_add(round as u64),
                     p_budget,
                 );
-                telemetry.record_solver_stats(&pstats, pms, pst);
+                telemetry.record_solver_stats_split(&pstats, pinit_ms, psolve_ms, pst);
                 (pst, pm)
             } else {
                 (st, m)
@@ -1311,14 +1321,14 @@ pub fn optimize_window_with_options(
                 timeout_ms: Some(cfg.portfolio_timeout_ms.min(rem_ms)),
                 ..SolveBudget::default()
             };
-            let (pst, pm, pstats, pms) = cnf.solve_portfolio(
+            let (pst, pm, pstats, pinit_ms, psolve_ms) = cnf.solve_portfolio_timed(
                 cfg.portfolio_threads,
                 cfg.portfolio_pin,
                 cfg.use_sym_break,
                 cfg.seed.wrapping_add(round as u64),
                 p_budget,
             );
-            telemetry.record_solver_stats(&pstats, pms, pst);
+            telemetry.record_solver_stats_split(&pstats, pinit_ms, psolve_ms, pst);
             (pst, pm)
         };
 
@@ -1332,6 +1342,7 @@ pub fn optimize_window_with_options(
                 break;
             }
             SolveStatus::Sat => {
+                let t_ver = Instant::now();
                 let m = model.expect("SAT must produce model");
                 let mid = topo.decode(&m);
                 let mut full = Vec::with_capacity(win.prefix.len() + mid.len() + win.suffix.len());
@@ -1343,6 +1354,7 @@ pub fn optimize_window_with_options(
                 let ver = verify_exhaustive_swar_comparators(win.n, &full);
                 if ver.valid {
                     let (candidate, _pruned) = Network::new(win.n, full).prune_redundant();
+                    telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
                     let new_size = candidate.size();
                     let new_depth = candidate.depth();
                     let depth_ok = cfg.max_depth_limit.is_none_or(|dl| new_depth <= dl);
@@ -1382,13 +1394,18 @@ pub fn optimize_window_with_options(
                         }
                     }
                     // Candidate violated depth cap or was identical: block and continue.
+                    let t_blk = Instant::now();
                     cnf.add_clause(&topo.blocking_clause(&m));
+                    telemetry.timers.t_cnf_build_ms += t_blk.elapsed().as_secs_f64() * 1000.0;
                     continue;
                 }
 
                 // Collect diverse failing inputs x*, map through prefix P to get P(x*) in O(P)!
                 let sample_cap = (cfg.batch_size * 8).max(128);
                 let raw_fail = collect_failing_inputs_diverse(win.n, &full, sample_cap);
+                telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+
+                let t_cnf = Instant::now();
                 let mut mid_plus_suffix = Vec::with_capacity(mid.len() + win.suffix.len());
                 mid_plus_suffix.extend_from_slice(&mid);
                 mid_plus_suffix.extend_from_slice(&win.suffix);
@@ -1435,6 +1452,7 @@ pub fn optimize_window_with_options(
                         }
                     }
                 }
+                telemetry.timers.t_cnf_build_ms += t_cnf.elapsed().as_secs_f64() * 1000.0;
             }
         }
     }

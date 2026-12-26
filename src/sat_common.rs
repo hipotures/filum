@@ -61,6 +61,25 @@ pub enum SatBackend {
     CertifiedLrat,
 }
 
+/// Zero-overhead phase timing breakdown recorded across one SAT-LNS or SAT-CEGAR run.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LnsPhaseTimers {
+    /// `extract_window` + `output_bitset_of_comparators` + `op_unsorted`/`failing_ps` + `analyze_entry_set`.
+    pub t_op_extract_ms: f64,
+    /// `build_window_topology` + all `encode_window_vector` / `encode_test_vector` + `select_diverse_vectors`.
+    pub t_cnf_build_ms: f64,
+    /// `Solver`/`PortfolioSolver` clause-loading init + `stats.prefork_ms`.
+    pub t_solver_init_prefork_ms: f64,
+    /// Raw `SolverStats::prefork_ms` accumulated across solver calls.
+    pub prefork_ms: f64,
+    /// `solve_incremental` + `solve_portfolio` solve time (net of `t_solver_init_prefork_ms`).
+    pub t_sat_solve_ms: f64,
+    /// `verify_exhaustive_swar_comparators` + `prune_redundant` + `collect_failing_inputs_diverse`.
+    pub t_cegar_verify_ms: f64,
+    /// Harness wait / join / queue-empty time (populated by schedulers/benchmarks).
+    pub t_barrier_idle_ms: f64,
+}
+
 /// Telemetry recorded across one SAT-CEGAR or SAT-LNS synthesis run.
 #[derive(Clone, Debug, Default)]
 pub struct SatTelemetry {
@@ -77,13 +96,29 @@ pub struct SatTelemetry {
     pub lrat_verified: bool,
     pub cnf_path: Option<PathBuf>,
     pub lrat_path: Option<PathBuf>,
+    pub timers: LnsPhaseTimers,
 }
 
 impl SatTelemetry {
     pub fn record_solver_stats(&mut self, stats: &SolverStats, elapsed_ms: f64, status: SolveStatus) {
-        self.total_solve_ms += elapsed_ms;
+        self.record_solver_stats_split(stats, 0.0, elapsed_ms, status);
+    }
+
+    /// Records solver stats while splitting clause-load/prefork overhead from pure solve time.
+    pub fn record_solver_stats_split(
+        &mut self,
+        stats: &SolverStats,
+        init_overhead_ms: f64,
+        solve_wall_ms: f64,
+        status: SolveStatus,
+    ) {
+        self.total_solve_ms += init_overhead_ms + solve_wall_ms;
         self.conflicts += stats.agg_conflicts.max(stats.conflicts);
         self.propagations += stats.agg_propagations.max(stats.propagations);
+        let prefork_clamped = stats.prefork_ms.clamp(0.0, solve_wall_ms.max(0.0));
+        self.timers.prefork_ms += stats.prefork_ms;
+        self.timers.t_solver_init_prefork_ms += init_overhead_ms + prefork_clamped;
+        self.timers.t_sat_solve_ms += (solve_wall_ms - prefork_clamped).max(0.0);
         match status {
             SolveStatus::Sat => self.sat_calls += 1,
             SolveStatus::Unsat => self.unsat_calls += 1,
@@ -283,10 +318,24 @@ impl CnfBuilder {
         seed: u64,
         budget: SolveBudget,
     ) -> (SolveStatus, Option<Vec<bool>>, SolverStats, f64) {
+        let (st, m, stats, init_ms, solve_ms) =
+            self.solve_portfolio_timed(threads, pin, enable_sym_break, seed, budget);
+        (st, m, stats, init_ms + solve_ms)
+    }
+
+    /// Same as [`Self::solve_portfolio`], returning `(init_ms, solve_wall_ms)` separately.
+    pub fn solve_portfolio_timed(
+        &self,
+        threads: usize,
+        pin: PinMode,
+        enable_sym_break: bool,
+        seed: u64,
+        budget: SolveBudget,
+    ) -> (SolveStatus, Option<Vec<bool>>, SolverStats, f64, f64) {
         if self.unsat_trivial {
-            return (SolveStatus::Unsat, None, SolverStats::default(), 0.0);
+            return (SolveStatus::Unsat, None, SolverStats::default(), 0.0, 0.0);
         }
-        solve_cnf_portfolio(
+        solve_cnf_portfolio_timed(
             self.n_vars,
             &self.clauses,
             threads,
@@ -314,6 +363,28 @@ pub fn solve_cnf_portfolio(
     seed: u64,
     budget: SolveBudget,
 ) -> (SolveStatus, Option<Vec<bool>>, SolverStats, f64) {
+    let (st, m, stats, init_ms, solve_ms) = solve_cnf_portfolio_timed(
+        n_vars,
+        clauses,
+        threads,
+        pin,
+        enable_sym_break,
+        seed,
+        budget,
+    );
+    (st, m, stats, init_ms + solve_ms)
+}
+
+/// Standalone CNF solve returning `(init_load_ms, solve_wall_ms)` separately for profiling.
+pub fn solve_cnf_portfolio_timed(
+    n_vars: usize,
+    clauses: &[Vec<Lit>],
+    threads: usize,
+    pin: PinMode,
+    enable_sym_break: bool,
+    seed: u64,
+    budget: SolveBudget,
+) -> (SolveStatus, Option<Vec<bool>>, SolverStats, f64, f64) {
     let mut base_cfg = SolverConfig::default();
     base_cfg.seed = seed;
     base_cfg.enable_sym_break = enable_sym_break;
@@ -324,8 +395,10 @@ pub fn solve_cnf_portfolio(
         for cl in clauses {
             solver.add_clause(cl);
         }
+        let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_solve = Instant::now();
         let status = solver.solve(budget);
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
         let stats = solver.stats();
         let model = if status == SolveStatus::Sat {
             let mut m = Vec::with_capacity(n_vars);
@@ -336,7 +409,7 @@ pub fn solve_cnf_portfolio(
         } else {
             None
         };
-        return (status, model, stats, elapsed_ms);
+        return (status, model, stats, init_ms, solve_ms);
     }
 
     let pcfg = PortfolioConfig {
@@ -348,8 +421,10 @@ pub fn solve_cnf_portfolio(
     for cl in clauses {
         psolver.add_clause(cl);
     }
+    let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t_solve = Instant::now();
     let status = psolver.solve(budget);
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
     let stats = psolver.stats();
     let model = if status == SolveStatus::Sat {
         let mut m = Vec::with_capacity(n_vars);
@@ -360,7 +435,7 @@ pub fn solve_cnf_portfolio(
     } else {
         None
     };
-    (status, model, stats, elapsed_ms)
+    (status, model, stats, init_ms, solve_ms)
 }
 
 /// Encodes `sum(lits) <= 1` using pairwise binary clauses.

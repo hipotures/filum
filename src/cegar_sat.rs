@@ -567,6 +567,7 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
     }
 
     // Exact O(P) only when n fits comfortably in OutputBitset.
+    let t_op = Instant::now();
     let op_unsorted: Vec<u32> = if n <= 18 && n <= MAX_BITSET_N {
         output_set_of_comparators(n, &prefix)
             .into_iter()
@@ -575,7 +576,9 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
     } else {
         Vec::new()
     };
+    telemetry.timers.t_op_extract_ms += t_op.elapsed().as_secs_f64() * 1000.0;
 
+    let t_cnf0 = Instant::now();
     let mut solver_cfg = SolverConfig::default();
     solver_cfg.seed = cfg.seed;
     solver_cfg.enable_sym_break = false;
@@ -584,6 +587,7 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
     let topo = match build_topology(&mut cnf, cfg, &prefix, prefix_depth, &op_unsorted) {
         Ok(t) => t,
         Err(st) => {
+            telemetry.timers.t_cnf_build_ms += t_cnf0.elapsed().as_secs_f64() * 1000.0;
             return CegarResult {
                 status: st,
                 network: None,
@@ -611,6 +615,7 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
             }
         }
     }
+    telemetry.timers.t_cnf_build_ms += t_cnf0.elapsed().as_secs_f64() * 1000.0;
 
     let mut final_status = CegarStatus::Timeout;
     let mut found_net: Option<Network> = None;
@@ -641,15 +646,15 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
                     timeout_ms: Some(cfg.portfolio_timeout_ms.min(rem_total_ms)),
                     ..SolveBudget::default()
                 };
-                let (pst, pm, pstats, pms) = cnf.solve_portfolio(
+                let (pst, pm, pstats, pinit_ms, psolve_ms) = cnf.solve_portfolio_timed(
                     cfg.portfolio_threads,
                     cfg.portfolio_pin,
                     cfg.use_sym_break,
                     cfg.seed.wrapping_add(round as u64),
                     p_budget,
                 );
-                telemetry.record_solver_stats(&pstats, pms, pst);
-                (pst, pm, pstats, pms)
+                telemetry.record_solver_stats_split(&pstats, pinit_ms, psolve_ms, pst);
+                (pst, pm, pstats, pinit_ms + psolve_ms)
             } else {
                 (st, m, stats, ms)
             }
@@ -658,15 +663,15 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
                 timeout_ms: Some(cfg.portfolio_timeout_ms.min(rem_total_ms)),
                 ..SolveBudget::default()
             };
-            let (pst, pm, pstats, pms) = cnf.solve_portfolio(
+            let (pst, pm, pstats, pinit_ms, psolve_ms) = cnf.solve_portfolio_timed(
                 cfg.portfolio_threads,
                 cfg.portfolio_pin,
                 cfg.use_sym_break,
                 cfg.seed.wrapping_add(round as u64),
                 p_budget,
             );
-            telemetry.record_solver_stats(&pstats, pms, pst);
-            (pst, pm, pstats, pms)
+            telemetry.record_solver_stats_split(&pstats, pinit_ms, psolve_ms, pst);
+            (pst, pm, pstats, pinit_ms + psolve_ms)
         };
         let _ = (stats, ms);
 
@@ -680,6 +685,7 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
                 break;
             }
             SolveStatus::Sat => {
+                let t_ver = Instant::now();
                 let m = model.expect("SAT must yield model");
                 let tail = topo.decode(&m);
                 let mut full = prefix.clone();
@@ -688,6 +694,7 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
                 let ver = verify_exhaustive_swar_comparators(n, &full);
                 if ver.valid {
                     let net = Network::new(n, full).canonicalize_layers();
+                    telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
                     if cfg.max_size.is_none_or(|ms| net.size() <= ms)
                         && net.depth() <= cfg.target_depth
                     {
@@ -695,13 +702,18 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
                         final_status = CegarStatus::Sat;
                         break;
                     }
+                    let t_blk = Instant::now();
                     cnf.add_clause(&topo.blocking_clause(&m));
+                    telemetry.timers.t_cnf_build_ms += t_blk.elapsed().as_secs_f64() * 1000.0;
                     continue;
                 }
 
                 // Collect diverse raw counterexamples x*, map to P(x*) in O(P).
                 let sample_cap = (cfg.batch_size * 8).max(128);
                 let raw_fail = collect_failing_inputs_diverse(n, &full, sample_cap);
+                telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+
+                let t_cnf = Instant::now();
                 let mut mapped_fail: Vec<u32> = Vec::with_capacity(raw_fail.len());
                 for x in raw_fail {
                     let mut v = x;
@@ -747,6 +759,7 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
                         }
                     }
                 }
+                telemetry.timers.t_cnf_build_ms += t_cnf.elapsed().as_secs_f64() * 1000.0;
             }
         }
     }
