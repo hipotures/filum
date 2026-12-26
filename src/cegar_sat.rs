@@ -11,9 +11,8 @@ use std::time::Instant;
 
 use nodus::{Lit, PinMode, SolveBudget, SolveStatus, SolverConfig};
 
-use crate::network::{
-    Comparator, MAX_BITSET_N, Network, is_sorted_bits, output_set_of_comparators,
-};
+use crate::cegar_select::CegarSelector;
+use crate::network::{Comparator, MAX_BITSET_N, Network, is_sorted_bits};
 use crate::sat_common::{
     CnfBuilder, SatTelemetry, Signal, certify_unsat_cnf, dual_vector, encode_at_most_k_sinz,
     encode_comparator_guarded_signal, encode_exactly_one, encode_passthrough_guarded_signal,
@@ -582,12 +581,11 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
     }
 
     // Exact O(P) only when n fits comfortably in OutputBitset.
+    let mut selector = CegarSelector::new();
     let t_op = Instant::now();
     let op_unsorted: Vec<u32> = if n <= 18 && n <= MAX_BITSET_N {
-        output_set_of_comparators(n, &prefix)
-            .into_iter()
-            .filter(|&v| !is_sorted_bits(v as u64, n))
-            .collect()
+        let (_bs, unsorted, _fps) = selector.extract_op_and_failing_ps(n, &prefix, &[]);
+        unsorted
     } else {
         Vec::new()
     };

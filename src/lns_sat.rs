@@ -24,9 +24,9 @@ use std::time::Instant;
 
 use nodus::{Lit, PinMode, SolveBudget, SolveStatus, SolverConfig};
 
+use crate::cegar_select::CegarSelector;
 use crate::network::{
     Comparator, MAX_BITSET_N, Network, compute_depth, compute_layers, is_sorted_bits,
-    output_bitset_of_comparators, suffix_is_sorted,
 };
 use crate::sat_common::{
     CnfBuilder, SatTelemetry, Signal, dual_vector, encode_at_most_k_sinz,
@@ -606,58 +606,6 @@ impl WindowTopology {
     }
 }
 
-/// Computes which pairs `(i, j)` can fire (`v[i]==1 && v[j]==0`) for at least one `v in op_vectors`.
-/// Also computes whether each wire is constant (`Some(false)` or `Some(true)`) across `O(P)`.
-fn analyze_entry_set(
-    n: usize,
-    op_vectors: &[u32],
-    active_wires: &[u8],
-) -> (Vec<Option<bool>>, Vec<(Comparator, bool)>) {
-    let mut all_zero = vec![true; n];
-    let mut all_one = vec![true; n];
-    for &v in op_vectors {
-        for i in 0..n {
-            if ((v >> i) & 1) != 0 {
-                all_zero[i] = false;
-            } else {
-                all_one[i] = false;
-            }
-        }
-    }
-    let const_wires: Vec<Option<bool>> = (0..n)
-        .map(|i| {
-            if op_vectors.is_empty() {
-                None
-            } else if all_zero[i] {
-                Some(false)
-            } else if all_one[i] {
-                Some(true)
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let mut pairs = Vec::new();
-    for a in 0..active_wires.len() {
-        for b in (a + 1)..active_wires.len() {
-            let i = active_wires[a];
-            let j = active_wires[b];
-            let mut fires = op_vectors.is_empty();
-            if !fires {
-                for &v in op_vectors {
-                    if ((v >> i) & 1) == 1 && ((v >> j) & 1) == 0 {
-                        fires = true;
-                        break;
-                    }
-                }
-            }
-            pairs.push((Comparator::new(i, j), fires));
-        }
-    }
-    (const_wires, pairs)
-}
-
 fn build_window_topology(
     cnf: &mut CnfBuilder,
     win: &ExtractedWindow,
@@ -1216,10 +1164,6 @@ pub fn optimize_window_with_options(
         };
     }
 
-    // Compute exact O(P) and surviving vectors entering M that `P o S` fails on (dropping M!).
-    let op_bitset = output_bitset_of_comparators(win.n, &win.prefix);
-    let op_size = op_bitset.len();
-
     // Build suffix with fixed gates preserved (used for quick failing_ps seed check).
     let mut fixed_mid_and_suffix = Vec::new();
     for seg in &win.segments {
@@ -1229,31 +1173,26 @@ pub fn optimize_window_with_options(
     }
     fixed_mid_and_suffix.extend_from_slice(&win.suffix);
 
-    let mut op_unsorted: Vec<u32> = Vec::new();
-    let mut failing_ps: Vec<u32> = Vec::new();
-    for (word_idx, &word) in op_bitset.bits.iter().enumerate() {
-        let mut w = word;
-        let base = (word_idx as u32) << 6;
-        while w != 0 {
-            let bit = w.trailing_zeros();
-            let v = base | bit;
-            if !is_sorted_bits(v as u64, win.n) {
-                op_unsorted.push(v);
-                if !suffix_is_sorted(win.n, &fixed_mid_and_suffix, v) {
-                    failing_ps.push(v);
-                }
-            }
-            w &= w - 1;
-        }
-    }
-    let failing_ps_count = failing_ps.len();
-
-    // Analyze constant wires and dead-on-entry pairs over O(P).
-    let (_const_wires, pair_info) = analyze_entry_set(win.n, &op_unsorted, &win.active_wires);
+    // Compute exact O(P), SWAR suffix-equivalence failing_ps, and SWAR dead-on-entry pairs.
+    let mut selector = CegarSelector::new();
+    let (op_bitset_ref, op_unsorted, failing_ps) =
+        selector.extract_op_and_failing_ps(win.n, &win.prefix, &fixed_mid_and_suffix);
+    let op_size = op_bitset_ref.len();
+    let entry = CegarSelector::analyze_entry_set_swar(op_bitset_ref, &win.active_wires);
+    let pair_info = entry.pair_fires;
+    let op_bitset_dual = win.self_dual.then(|| op_bitset_ref.clone());
+    // When `fixed_mid_and_suffix` is empty (tail window), every unsorted vector in O(P) fails.
+    let failing_ps_count = if fixed_mid_and_suffix.is_empty() {
+        op_unsorted.len()
+    } else {
+        failing_ps.len()
+    };
     telemetry.timers.t_op_extract_ms += t_op.elapsed().as_secs_f64() * 1000.0;
 
     // Quick win: if `P o (fixed gates) o S` is already valid (all of M was redundant!), return immediately!
-    if failing_ps.is_empty() && !matches!(cfg.mode, LnsMode::NeutralJump) {
+    let ps_already_valid =
+        op_unsorted.is_empty() || (!fixed_mid_and_suffix.is_empty() && failing_ps.is_empty());
+    if ps_already_valid && !matches!(cfg.mode, LnsMode::NeutralJump) {
         let t_ver = Instant::now();
         let mut full = win.prefix.clone();
         full.extend_from_slice(&fixed_mid_and_suffix);
@@ -1318,9 +1257,9 @@ pub fn optimize_window_with_options(
         if tested_set.insert(v) {
             encode_window_vector(&mut cnf, &topo, &win.suffix, v);
         }
-        if win.self_dual {
+        if let Some(ref bs) = op_bitset_dual {
             let dv = dual_vector(win.n, v);
-            if op_bitset.contains(dv) && !is_sorted_bits(dv as u64, win.n) && tested_set.insert(dv) {
+            if bs.contains(dv) && !is_sorted_bits(dv as u64, win.n) && tested_set.insert(dv) {
                 encode_window_vector(&mut cnf, &topo, &win.suffix, dv);
             }
         }
@@ -1494,9 +1433,9 @@ pub fn optimize_window_with_options(
                         if tested_set.insert(px) {
                             encode_window_vector(&mut cnf, &topo, &win.suffix, px);
                         }
-                        if win.self_dual {
+                        if let Some(ref bs) = op_bitset_dual {
                             let dpx = dual_vector(win.n, px);
-                            if op_bitset.contains(dpx)
+                            if bs.contains(dpx)
                                 && !is_sorted_bits(dpx as u64, win.n)
                                 && tested_set.insert(dpx)
                             {

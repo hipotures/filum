@@ -11,7 +11,9 @@
 
 use sortnet::baselines::{load_baselines_dir, load_network_file};
 use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
-use sortnet::evolver::{EvolverConfig, run_evolver, sorter_hunter_walk};
+use sortnet::evolver::{
+    EvolverConfig, NetworkSink, run_evolver, sorter_hunter_walk, sorter_hunter_walk_with_control,
+};
 use sortnet::lns_sat::{
     LnsBatchConfig, LnsConfig, LnsMode, LnsStatus, LnsWorkItem, WindowEncoding,
     estimate_window_difficulty, generate_comparator_windows, generate_layer_windows,
@@ -22,7 +24,6 @@ use sortnet::topology::{CpuTopology, SchedMode, ScopedAffinity};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use sortnet::telemetry::{
     A2_EXIT_STOPPED, A2Control, A2Runtime, ConfigRow, EventRow, EvolverSample,
     MeasurementPayload, MeasurementStatus, ProgressPoint, SatWindowSample, ScoreboardRow,
@@ -750,37 +751,39 @@ fn cmd_lns(args: &[String]) {
             let ev_threads = ev_cpus.len().max(1);
             let ev_handle = std::thread::spawn(move || {
                 let _aff = ScopedAffinity::new(&ev_cpus);
-                let mut slice_idx = 0u64;
-                while !ev_stop_c.load(Ordering::Relaxed) {
-                    let ecfg = EvolverConfig {
-                        n: ev_seed_net.n,
-                        target_size: ev_seed_net.size(),
-                        max_depth,
-                        threads: ev_threads,
-                        time_limit_secs: 2.0,
-                        seed: seed.wrapping_add(slice_idx.wrapping_mul(7919)),
-                        diversity_pool_max: 16,
-                        prune_valid: true,
-                        stop_on_first_valid: false,
-                        ..Default::default()
-                    };
-                    let eres = sorter_hunter_walk(std::slice::from_ref(&ev_seed_net), &ecfg, 2);
-                    let mut seen = ev_seen_c.lock().unwrap();
-                    let mut q = ev_queue_c.lock().unwrap();
-                    for cand in eres.pool {
-                        if cand.size() <= ev_seed_net.size()
-                            && max_depth.is_none_or(|md| cand.depth() <= md)
-                            && verify_exhaustive_swar(&cand).valid
-                            && seen.insert(cand.dual_canonical_fingerprint())
-                        {
-                            q.push_back(cand);
-                        }
+                let target_sz = ev_seed_net.size();
+                let ev_seen_sink = Arc::clone(&ev_seen_c);
+                let ev_queue_sink = Arc::clone(&ev_queue_c);
+                let sink: NetworkSink = Arc::new(move |cand: Network| {
+                    if cand.size() <= target_sz
+                        && max_depth.is_none_or(|md| cand.depth() <= md)
+                        && ev_seen_sink
+                            .lock()
+                            .unwrap()
+                            .insert(cand.dual_canonical_fingerprint())
+                    {
+                        ev_queue_sink.lock().unwrap().push_back(cand);
                     }
-                    slice_idx += 1;
-                    if q.len() >= 16 {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                }
+                });
+                let ecfg = EvolverConfig {
+                    n: ev_seed_net.n,
+                    target_size: target_sz,
+                    max_depth,
+                    threads: ev_threads,
+                    time_limit_secs: 3600.0,
+                    seed,
+                    diversity_pool_max: 64,
+                    prune_valid: true,
+                    stop_on_first_valid: false,
+                    ..Default::default()
+                };
+                let _ = sorter_hunter_walk_with_control(
+                    std::slice::from_ref(&ev_seed_net),
+                    &ecfg,
+                    2,
+                    Some(ev_stop_c),
+                    Some(sink),
+                );
             });
 
             let bcfg = LnsBatchConfig {

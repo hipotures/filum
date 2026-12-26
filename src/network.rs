@@ -84,30 +84,24 @@ impl Comparator {
         Self::new(perm[self.i as usize], perm[self.j as usize])
     }
 
-    /// Applies this comparator to a scalar bit-packed 0-1 vector.
+    /// Applies this comparator to a scalar bit-packed 0-1 vector (branchless).
     ///
     /// Bit `k` represents channel `k`. A swap occurs iff bit `i` is 1 and bit `j` is 0.
     #[inline]
     pub fn apply_scalar(self, x: u64) -> u64 {
         let bi = (x >> self.i) & 1;
         let bj = (x >> self.j) & 1;
-        if bi > bj {
-            x ^ (1u64 << self.i) ^ (1u64 << self.j)
-        } else {
-            x
-        }
+        let swap = bi & !bj;
+        x ^ (swap << self.i) ^ (swap << self.j)
     }
 
-    /// Applies this comparator to a `u32` bit-packed 0-1 vector.
+    /// Applies this comparator to a `u32` bit-packed 0-1 vector (branchless).
     #[inline]
     pub fn apply_u32(self, x: u32) -> u32 {
         let bi = (x >> self.i) & 1;
         let bj = (x >> self.j) & 1;
-        if bi > bj {
-            x ^ (1u32 << self.i) ^ (1u32 << self.j)
-        } else {
-            x
-        }
+        let swap = bi & !bj;
+        x ^ (swap << self.i) ^ (swap << self.j)
     }
 
     /// Applies this comparator across 64 parallel bit-sliced vectors.
@@ -172,9 +166,27 @@ pub fn suffix_unsorted_inputs(n: usize, suffix: &[Comparator], candidates: &[u32
 }
 
 /// Computes exact greedy ASAP parallel depth for a comparator slice on `n` channels.
+///
+/// Uses a zero-allocation stack array for `n <= MAX_SWAR_N`.
+#[inline]
 pub fn compute_depth(n: usize, comparators: &[Comparator]) -> usize {
     if comparators.is_empty() {
         return 0;
+    }
+    if n <= MAX_SWAR_N {
+        let mut wire_ready = [0u16; MAX_SWAR_N];
+        let mut max_depth = 0u16;
+        for &c in comparators {
+            let i = c.i as usize;
+            let j = c.j as usize;
+            let d = wire_ready[i].max(wire_ready[j]) + 1;
+            wire_ready[i] = d;
+            wire_ready[j] = d;
+            if d > max_depth {
+                max_depth = d;
+            }
+        }
+        return max_depth as usize;
     }
     let mut wire_ready = vec![0usize; n];
     let mut max_depth = 0usize;
@@ -226,6 +238,12 @@ impl OutputBitset {
             n,
             bits: vec![0u64; total.div_ceil(64)],
         }
+    }
+
+    /// Clears all bits in this bitset in place without deallocating.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bits.fill(0);
     }
 
     #[inline]
@@ -644,17 +662,17 @@ impl Network {
             return (cur, total_removed);
         }
 
-        // Greedy backward pass tends to find redundant late comparators immediately.
+        // Reuse a single scratch buffer across the greedy backward pass.
+        let mut candidate = Vec::with_capacity(cur.comparators.len());
         let mut idx = cur.comparators.len();
         while idx > 0 {
             idx -= 1;
-            let mut candidate = Vec::with_capacity(cur.comparators.len() - 1);
+            candidate.clear();
             candidate.extend_from_slice(&cur.comparators[..idx]);
             candidate.extend_from_slice(&cur.comparators[idx + 1..]);
             if crate::verifier::verify_slice_fast(cur.n, &candidate) {
-                cur.comparators = candidate;
+                std::mem::swap(&mut cur.comparators, &mut candidate);
                 total_removed += 1;
-                // Re-check any newly dead comparators only if we keep shrinking.
                 let (pruned, more_dead) = cur.prune_dead();
                 if !more_dead.is_empty() {
                     total_removed += more_dead.len();
