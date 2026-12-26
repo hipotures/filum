@@ -9,6 +9,7 @@
 use crate::network::{
     Comparator, MAX_SWAR_N, Network, SWAR_BASIS, compute_depth,
 };
+use std::sync::OnceLock;
 use std::thread;
 
 /// Default maximum number of counterexamples recorded by [`verify_exhaustive_swar`].
@@ -190,11 +191,312 @@ pub fn verify_exhaustive_swar_parallel(net: &Network, threads: usize) -> Verific
     }
 }
 
-/// Fast zero-allocation early-exit SWAR check returning `true` iff ALL `2^n` inputs sort.
 #[inline]
-pub fn verify_slice_fast(n: usize, comparators: &[Comparator]) -> bool {
+fn apply_swar_fixed(comp: Comparator, wires: &mut [u64; MAX_SWAR_N]) {
+    let i = comp.i as usize;
+    let j = comp.j as usize;
+    let a = wires[i];
+    let b = wires[j];
+    wires[i] = a & b;
+    wires[j] = a | b;
+}
+
+/// Precomputed exact base-3 chunks for 5 disjoint leading comparators (`3^5 = 243` states).
+///
+/// For any disjoint pair `(a, b)`, `min/max` maps `{00, 01, 10, 11} -> {00, 01, 11}` (exact 3 states).
+/// Packing 5 pairs into 4 64-lane SWAR chunks yields 243/256 (94.9%) lane utilization with zero
+/// per-call initialization overhead.
+pub(crate) struct Base3Table5 {
+    pub chunks: [[[u64; 2]; 5]; 4],
+    pub masks: [u64; 4],
+}
+
+pub(crate) fn base3_table_5() -> &'static Base3Table5 {
+    static TABLE: OnceLock<Base3Table5> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut chunks = [[[0u64; 2]; 5]; 4];
+        for idx in 0..243usize {
+            let chunk = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            let mut rem = idx;
+            for p in 0..5 {
+                let d = rem % 3;
+                rem /= 3;
+                if d == 1 {
+                    chunks[chunk][p][1] |= bit;
+                } else if d == 2 {
+                    chunks[chunk][p][0] |= bit;
+                    chunks[chunk][p][1] |= bit;
+                }
+            }
+        }
+        let masks = [!0u64, !0u64, !0u64, (1u64 << (243 - 192)) - 1];
+        Base3Table5 { chunks, masks }
+    })
+}
+
+/// Finds the maximal leading prefix of mutually disjoint comparators in `comps`.
+///
+/// Returns `(l0_len, pairs, unpaired_wires)` where `pairs` has length `l0_len`.
+#[inline]
+pub(crate) fn extract_disjoint_l0(n: usize, comps: &[Comparator]) -> (usize, [Comparator; 16], usize, [u8; MAX_SWAR_N], usize) {
+    let mut used = 0u32;
+    let mut pairs = [Comparator { i: 0, j: 0 }; 16];
+    let mut p_len = 0usize;
+    let mut l0_len = 0usize;
+    for &c in comps {
+        let bit_i = 1u32 << c.i;
+        let bit_j = 1u32 << c.j;
+        if (used & (bit_i | bit_j)) != 0 || p_len >= 16 {
+            break;
+        }
+        used |= bit_i | bit_j;
+        pairs[p_len] = c;
+        p_len += 1;
+        l0_len += 1;
+    }
+    let mut singles = [0u8; MAX_SWAR_N];
+    let mut s_len = 0usize;
+    for w in 0..n {
+        if (used & (1u32 << w)) == 0 {
+            singles[s_len] = w as u8;
+            s_len += 1;
+        }
+    }
+    (l0_len, pairs, p_len, singles, s_len)
+}
+
+/// Reconstructs the exact entry input vector for a failing lane of a `Base3Table5` chunk.
+#[inline]
+fn reconstruct_l0_ce(
+    hi_bits: u32,
+    low_pairs: &[Comparator],
+    tbl: &Base3Table5,
+    lc: usize,
+    lane: u32,
+) -> u32 {
+    let mut v = hi_bits;
+    for (p, &c) in low_pairs.iter().enumerate() {
+        let bi = ((tbl.chunks[lc][p][0] >> lane) & 1) as u32;
+        let bj = ((tbl.chunks[lc][p][1] >> lane) & 1) as u32;
+        v |= (bi << c.i) | (bj << c.j);
+    }
+    v
+}
+
+/// Exact single-pass SWAR validity check using leading-disjoint-`L0` image reduction.
+///
+/// Mathematically 100% equivalent to checking all `2^n` inputs: every comparator `(i, j)` in the
+/// maximal disjoint leading prefix `L0` maps `{0,1}^2 -> {(0,0),(0,1),(1,1)}`, so evaluating the
+/// tail on the exact image `O(L0)` covers every reachable state (`3^P * 2^(n-2P)` vs `2^n`).
+/// Returns `None` iff valid, or `Some(failing_input)` where `full(failing_input)` is unsorted.
+pub fn verify_l0_reduced_or_ce(n: usize, comparators: &[Comparator]) -> Option<u32> {
     if n <= 1 {
-        return true;
+        return None;
+    }
+    debug_assert!(n <= MAX_SWAR_N);
+    let (l0_len, pairs, p_len, singles, s_len) = extract_disjoint_l0(n, comparators);
+    if p_len < 5 {
+        return verify_slice_fast_or_ce(n, comparators);
+    }
+
+    let tbl = base3_table_5();
+    let tail = &comparators[l0_len..];
+    let hi_pairs = &pairs[5..p_len];
+    let low_pairs = &pairs[..5];
+    let hi_p_len = hi_pairs.len();
+    let total_hi_dims = hi_p_len + s_len;
+    let mut digits = [0u8; MAX_SWAR_N];
+    let mut hi_wires = [0u64; MAX_SWAR_N];
+    let mut wires = [0u64; MAX_SWAR_N];
+
+    loop {
+        let mut hi_bits = 0u32;
+        for (idx, &c) in hi_pairs.iter().enumerate() {
+            let d = digits[idx];
+            if d == 0 {
+                hi_wires[c.i as usize] = 0;
+                hi_wires[c.j as usize] = 0;
+            } else if d == 1 {
+                hi_wires[c.i as usize] = 0;
+                hi_wires[c.j as usize] = !0u64;
+                hi_bits |= 1u32 << c.j;
+            } else {
+                hi_wires[c.i as usize] = !0u64;
+                hi_wires[c.j as usize] = !0u64;
+                hi_bits |= (1u32 << c.i) | (1u32 << c.j);
+            }
+        }
+        for s_idx in 0..s_len {
+            let w = singles[s_idx] as usize;
+            if digits[hi_p_len + s_idx] == 0 {
+                hi_wires[w] = 0;
+            } else {
+                hi_wires[w] = !0u64;
+                hi_bits |= 1u32 << w;
+            }
+        }
+
+        for lc in 0..4 {
+            wires[..n].copy_from_slice(&hi_wires[..n]);
+            for (p, &c) in low_pairs.iter().enumerate() {
+                wires[c.i as usize] = tbl.chunks[lc][p][0];
+                wires[c.j as usize] = tbl.chunks[lc][p][1];
+            }
+            for &comp in tail {
+                apply_swar_fixed(comp, &mut wires);
+            }
+            let bad = unsorted_lane_mask(&wires, n) & tbl.masks[lc];
+            if bad != 0 {
+                let lane = bad.trailing_zeros();
+                return Some(reconstruct_l0_ce(hi_bits, low_pairs, tbl, lc, lane));
+            }
+        }
+
+        // Advance mixed-radix odometer (base 3 for hi_pairs, base 2 for singles).
+        let mut carry = true;
+        for idx in 0..total_hi_dims {
+            if !carry {
+                break;
+            }
+            let radix = if idx < hi_p_len { 3 } else { 2 };
+            digits[idx] += 1;
+            if digits[idx] < radix {
+                carry = false;
+            } else {
+                digits[idx] = 0;
+            }
+        }
+        if carry {
+            break;
+        }
+    }
+    None
+}
+
+/// Fused single-pass exact SWAR validity check + dead-comparator detection using `L0` reduction.
+///
+/// If valid (`None`), `ever_swapped[k]` is `true` iff `comparators[k]` swaps on at least one of
+/// the `2^n` inputs. If invalid (`Some(ce)`), returns immediately with a genuine counterexample
+/// (`ever_swapped` contents are unspecified on error).
+pub fn verify_l0_reduced_and_find_dead(
+    n: usize,
+    comparators: &[Comparator],
+    ever_swapped: &mut [bool],
+) -> Option<u32> {
+    debug_assert_eq!(ever_swapped.len(), comparators.len());
+    if n <= 1 {
+        ever_swapped.fill(false);
+        return None;
+    }
+    debug_assert!(n <= MAX_SWAR_N);
+    let (l0_len, pairs, p_len, singles, s_len) = extract_disjoint_l0(n, comparators);
+    if p_len < 5 {
+        return verify_and_find_dead_full(n, comparators, ever_swapped);
+    }
+
+    // Every comparator in a disjoint first layer swaps on input (1 << c.i).
+    ever_swapped[..l0_len].fill(true);
+    ever_swapped[l0_len..].fill(false);
+
+    let tbl = base3_table_5();
+    let tail = &comparators[l0_len..];
+    let tail_swapped = &mut ever_swapped[l0_len..];
+    let hi_pairs = &pairs[5..p_len];
+    let low_pairs = &pairs[..5];
+    let hi_p_len = hi_pairs.len();
+    let total_hi_dims = hi_p_len + s_len;
+    let mut digits = [0u8; MAX_SWAR_N];
+    let mut hi_wires = [0u64; MAX_SWAR_N];
+    let mut wires = [0u64; MAX_SWAR_N];
+    let mut live_count = 0usize;
+    let tail_len = tail.len();
+
+    loop {
+        let mut hi_bits = 0u32;
+        for (idx, &c) in hi_pairs.iter().enumerate() {
+            let d = digits[idx];
+            if d == 0 {
+                hi_wires[c.i as usize] = 0;
+                hi_wires[c.j as usize] = 0;
+            } else if d == 1 {
+                hi_wires[c.i as usize] = 0;
+                hi_wires[c.j as usize] = !0u64;
+                hi_bits |= 1u32 << c.j;
+            } else {
+                hi_wires[c.i as usize] = !0u64;
+                hi_wires[c.j as usize] = !0u64;
+                hi_bits |= (1u32 << c.i) | (1u32 << c.j);
+            }
+        }
+        for s_idx in 0..s_len {
+            let w = singles[s_idx] as usize;
+            if digits[hi_p_len + s_idx] == 0 {
+                hi_wires[w] = 0;
+            } else {
+                hi_wires[w] = !0u64;
+                hi_bits |= 1u32 << w;
+            }
+        }
+
+        for lc in 0..4 {
+            wires[..n].copy_from_slice(&hi_wires[..n]);
+            for (p, &c) in low_pairs.iter().enumerate() {
+                wires[c.i as usize] = tbl.chunks[lc][p][0];
+                wires[c.j as usize] = tbl.chunks[lc][p][1];
+            }
+            let mask = tbl.masks[lc];
+            if live_count < tail_len {
+                for (k, &comp) in tail.iter().enumerate() {
+                    let i = comp.i as usize;
+                    let j = comp.j as usize;
+                    let a = wires[i];
+                    let b = wires[j];
+                    if !tail_swapped[k] && ((a & !b) & mask) != 0 {
+                        tail_swapped[k] = true;
+                        live_count += 1;
+                    }
+                    wires[i] = a & b;
+                    wires[j] = a | b;
+                }
+            } else {
+                for &comp in tail {
+                    apply_swar_fixed(comp, &mut wires);
+                }
+            }
+            let bad = unsorted_lane_mask(&wires, n) & mask;
+            if bad != 0 {
+                let lane = bad.trailing_zeros();
+                return Some(reconstruct_l0_ce(hi_bits, low_pairs, tbl, lc, lane));
+            }
+        }
+
+        let mut carry = true;
+        for idx in 0..total_hi_dims {
+            if !carry {
+                break;
+            }
+            let radix = if idx < hi_p_len { 3 } else { 2 };
+            digits[idx] += 1;
+            if digits[idx] < radix {
+                carry = false;
+            } else {
+                digits[idx] = 0;
+            }
+        }
+        if carry {
+            break;
+        }
+    }
+    None
+}
+
+/// Fast zero-allocation early-exit SWAR check returning `None` iff ALL `2^n` inputs sort,
+/// or `Some(first_failing_input)` on the first failing chunk.
+#[inline]
+pub fn verify_slice_fast_or_ce(n: usize, comparators: &[Comparator]) -> Option<u32> {
+    if n <= 1 {
+        return None;
     }
     debug_assert!(n <= MAX_SWAR_N);
     let chunks = if n >= 6 { 1u64 << (n - 6) } else { 1u64 };
@@ -204,13 +506,65 @@ pub fn verify_slice_fast(n: usize, comparators: &[Comparator]) -> bool {
     for chunk in 0..chunks {
         init_chunk_wires(&mut wires, n, chunk);
         for &comp in comparators {
-            comp.apply_swar(&mut wires);
+            apply_swar_fixed(comp, &mut wires);
         }
-        if (unsorted_lane_mask(&wires, n) & valid_mask) != 0 {
-            return false;
+        let bad = unsorted_lane_mask(&wires, n) & valid_mask;
+        if bad != 0 {
+            return Some(((chunk << 6) | bad.trailing_zeros() as u64) as u32);
         }
     }
-    true
+    None
+}
+
+/// Fused literal `2^n` validity check + dead-comparator detection.
+fn verify_and_find_dead_full(
+    n: usize,
+    comparators: &[Comparator],
+    ever_swapped: &mut [bool],
+) -> Option<u32> {
+    ever_swapped.fill(false);
+    if n <= 1 {
+        return None;
+    }
+    debug_assert!(n <= MAX_SWAR_N);
+    let chunks = if n >= 6 { 1u64 << (n - 6) } else { 1u64 };
+    let valid_mask = if n >= 6 { !0u64 } else { (1u64 << (1usize << n)) - 1 };
+    let mut wires = [0u64; MAX_SWAR_N];
+    let mut live_count = 0usize;
+    let total_len = comparators.len();
+
+    for chunk in 0..chunks {
+        init_chunk_wires(&mut wires, n, chunk);
+        if live_count < total_len {
+            for (k, &comp) in comparators.iter().enumerate() {
+                let i = comp.i as usize;
+                let j = comp.j as usize;
+                let a = wires[i];
+                let b = wires[j];
+                if !ever_swapped[k] && ((a & !b) & valid_mask) != 0 {
+                    ever_swapped[k] = true;
+                    live_count += 1;
+                }
+                wires[i] = a & b;
+                wires[j] = a | b;
+            }
+        } else {
+            for &comp in comparators {
+                apply_swar_fixed(comp, &mut wires);
+            }
+        }
+        let bad = unsorted_lane_mask(&wires, n) & valid_mask;
+        if bad != 0 {
+            return Some(((chunk << 6) | bad.trailing_zeros() as u64) as u32);
+        }
+    }
+    None
+}
+
+/// Fast zero-allocation early-exit SWAR check returning `true` iff ALL `2^n` inputs sort.
+#[inline]
+pub fn verify_slice_fast(n: usize, comparators: &[Comparator]) -> bool {
+    verify_slice_fast_or_ce(n, comparators).is_none()
 }
 
 /// Counts exact number of unsorted inputs across all `2^n` vectors (zero heap allocation).
@@ -317,6 +671,9 @@ pub fn collect_failing_inputs_diverse(
 ) -> Vec<u32> {
     if max_examples == 0 || n <= 1 {
         return Vec::new();
+    }
+    if max_examples == 1 {
+        return verify_slice_fast_or_ce(n, comparators).into_iter().collect();
     }
     assert!(n <= MAX_SWAR_N, "SWAR verifier supports n <= {MAX_SWAR_N}, got {n}");
     let chunks = if n >= 6 { 1u64 << (n - 6) } else { 1u64 };
@@ -518,5 +875,48 @@ mod tests {
             }
         }
         assert_eq!(res3.unsorted_count, sc);
+    }
+
+    #[test]
+    fn test_l0_reduced_matches_exhaustive_and_find_dead() {
+        let entries = crate::baselines::load_known_best_json(std::path::Path::new("baselines/known_best.json"))
+            .expect("known_best.json must exist");
+        let mut nets: Vec<Network> = vec![crate::baselines::builtin_network(10).expect("builtin N=10 exists")];
+        for target_n in [11usize, 12, 14] {
+            if let Some(entry) = entries.iter().find(|e| e.n == target_n) {
+                nets.push(entry.network.clone());
+            }
+        }
+        assert!(nets.len() >= 3, "expected N=10 plus at least 2 known_best networks");
+
+        for net in &nets {
+            let n = net.n;
+            let mut ever_l0 = vec![false; net.comparators.len()];
+            let mut ever_full = vec![false; net.comparators.len()];
+            assert_eq!(verify_l0_reduced_or_ce(n, &net.comparators), None);
+            assert_eq!(verify_l0_reduced_and_find_dead(n, &net.comparators, &mut ever_l0), None);
+            assert_eq!(verify_and_find_dead_full(n, &net.comparators, &mut ever_full), None);
+            assert_eq!(ever_l0, ever_full, "ever_swapped mismatch on valid N={n}");
+
+            // Append a duplicate comparator (strictly dead) and verify identical dead detection.
+            let mut with_dead = net.comparators.clone();
+            with_dead.push(Comparator::new(0, 1));
+            let mut d_l0 = vec![false; with_dead.len()];
+            let mut d_full = vec![false; with_dead.len()];
+            assert_eq!(verify_l0_reduced_and_find_dead(n, &with_dead, &mut d_l0), None);
+            assert_eq!(verify_and_find_dead_full(n, &with_dead, &mut d_full), None);
+            assert_eq!(d_l0, d_full, "dead gate mismatch on N={n}");
+            assert!(!d_l0[with_dead.len() - 1], "appended duplicate must be dead");
+
+            // Break the network and ensure returned counterexample actually fails full network.
+            let mut broken = net.comparators.clone();
+            broken.pop();
+            let ce = verify_l0_reduced_or_ce(n, &broken).expect("broken network must fail");
+            assert!(!is_sorted_scalar(crate::network::apply_comparators_u32(&broken, ce) as u64, n));
+            let mut b_swapped = vec![false; broken.len()];
+            let ce2 = verify_l0_reduced_and_find_dead(n, &broken, &mut b_swapped)
+                .expect("broken network must fail in fused check");
+            assert!(!is_sorted_scalar(crate::network::apply_comparators_u32(&broken, ce2) as u64, n));
+        }
     }
 }
