@@ -195,6 +195,20 @@ impl LayerTopology {
         }
         cl
     }
+
+    /// Freezes topology variables referenced across incremental CEGAR rounds so Gear-2 BVE
+    /// never eliminates and restores them via `recon_stack` scans.
+    fn freeze_vars(&self, cnf: &mut CnfBuilder) {
+        cnf.sync_live_vars();
+        for &lit in &self.all_gate_lits {
+            cnf.freeze_var_unchecked(lit);
+        }
+        for row in &self.u {
+            for &lit in row {
+                cnf.freeze_var_unchecked(lit);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -387,24 +401,25 @@ fn build_topology(
 
 fn encode_test_vector(cnf: &mut CnfBuilder, topo: &LayerTopology, x: u32) {
     let n = topo.n;
+    debug_assert!(n <= 32, "encode_test_vector stack buffer supports n <= 32");
     let weight = x.count_ones() as usize;
     let zeros = n - weight;
 
-    let mut curr: Vec<Signal> = (0..n)
-        .map(|i| Signal::Const(((x >> i) & 1) != 0))
-        .collect();
+    let mut curr = [Signal::Const(false); 32];
+    for (i, slot) in curr[..n].iter_mut().enumerate() {
+        *slot = Signal::Const(((x >> i) & 1) != 0);
+    }
 
     for l in 0..topo.num_layers {
         let is_last = l + 1 == topo.num_layers;
-        let next: Vec<Signal> = (0..n)
-            .map(|i| {
-                if is_last {
-                    Signal::Const(i >= zeros)
-                } else {
-                    Signal::Var(cnf.new_var())
-                }
-            })
-            .collect();
+        let mut next = [Signal::Const(false); 32];
+        for (i, slot) in next[..n].iter_mut().enumerate() {
+            *slot = if is_last {
+                Signal::Const(i >= zeros)
+            } else {
+                Signal::Var(cnf.new_var())
+            };
+        }
 
         for i in 0..n {
             // Passthrough if unused.
@@ -582,7 +597,8 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
     let mut solver_cfg = SolverConfig::default();
     solver_cfg.seed = cfg.seed;
     solver_cfg.enable_sym_break = false;
-    let mut cnf = CnfBuilder::with_incremental_solver(solver_cfg);
+    let store_clauses = cfg.portfolio_threads > 1 || cfg.certify_unsat_dir.is_some();
+    let mut cnf = CnfBuilder::with_incremental_solver_opt(solver_cfg, store_clauses);
 
     let topo = match build_topology(&mut cnf, cfg, &prefix, prefix_depth, &op_unsorted) {
         Ok(t) => t,
@@ -599,6 +615,7 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
             };
         }
     };
+    topo.freeze_vars(&mut cnf);
 
     // Seed initial hard test vectors (also inject dual complement-reversal if self-dual).
     let prefix_is_sym = cfg.dual_symmetric && n.is_multiple_of(2) && is_slice_self_dual(n, &prefix);
@@ -775,9 +792,10 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
         && let Some(ref dir) = cfg.certify_unsat_dir
         && !cnf.is_trivially_unsat()
     {
+        let cert_clauses = cnf.export_clauses();
         match certify_unsat_cnf(
             cnf.num_vars(),
-            cnf.clauses(),
+            &cert_clauses,
             dir,
             &cfg.certify_tag,
             Some(cfg.portfolio_timeout_ms),

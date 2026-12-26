@@ -154,11 +154,16 @@ impl Signal {
     }
 }
 
-/// CNF builder that stores all clauses for replay/LRAT/portfolio and optionally
-/// forwards every new clause live to an incremental `nodus::Solver`.
+/// CNF builder that stores clauses in a flat CSR buffer (for replay/LRAT/portfolio)
+/// and optionally forwards every new clause live to an incremental `nodus::Solver`.
+/// When `store_clauses` is `false` (pure 1T incremental runs with no escalation/LRAT),
+/// clauses are forwarded straight to the live solver with zero mirror memory overhead.
 pub struct CnfBuilder {
     n_vars: usize,
-    clauses: Vec<Vec<Lit>>,
+    n_clauses: usize,
+    store_clauses: bool,
+    csr_lits: Vec<Lit>,
+    csr_offsets: Vec<usize>,
     live_solver: Option<Solver>,
     unsat_trivial: bool,
 }
@@ -184,22 +189,35 @@ impl CnfBuilder {
     pub fn new() -> Self {
         Self {
             n_vars: 0,
-            clauses: Vec::new(),
+            n_clauses: 0,
+            store_clauses: true,
+            csr_lits: Vec::new(),
+            csr_offsets: vec![0],
             live_solver: None,
             unsat_trivial: false,
         }
     }
 
     /// Creates a CNF builder wired to a live incremental 1T `nodus::Solver`.
-    pub fn with_incremental_solver(cfg: SolverConfig) -> Self {
+    /// When `store_clauses` is `false`, skips storing the CSR mirror (zero double-RAM
+    /// for pure 1T incremental solves that never escalate or emit LRAT).
+    pub fn with_incremental_solver_opt(cfg: SolverConfig, store_clauses: bool) -> Self {
         let mut solver = Solver::new(0, cfg);
         solver.reserve_vars(0);
         Self {
             n_vars: 0,
-            clauses: Vec::new(),
+            n_clauses: 0,
+            store_clauses,
+            csr_lits: Vec::new(),
+            csr_offsets: if store_clauses { vec![0] } else { Vec::new() },
             live_solver: Some(solver),
             unsat_trivial: false,
         }
+    }
+
+    /// Creates a CNF builder wired to a live incremental 1T `nodus::Solver` with CSR replay enabled.
+    pub fn with_incremental_solver(cfg: SolverConfig) -> Self {
+        Self::with_incremental_solver_opt(cfg, true)
     }
 
     #[inline]
@@ -209,12 +227,19 @@ impl CnfBuilder {
 
     #[inline]
     pub fn num_clauses(&self) -> usize {
-        self.clauses.len()
+        self.n_clauses
     }
 
-    #[inline]
-    pub fn clauses(&self) -> &[Vec<Lit>] {
-        &self.clauses
+    /// Materializes stored clauses as `Vec<Vec<Lit>>` (for LRAT certification / debugging).
+    pub fn export_clauses(&self) -> Vec<Vec<Lit>> {
+        if !self.store_clauses || self.csr_offsets.len() <= 1 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.csr_offsets.len() - 1);
+        for w in self.csr_offsets.windows(2) {
+            out.push(self.csr_lits[w[0]..w[1]].to_vec());
+        }
+        out
     }
 
     #[inline]
@@ -244,40 +269,112 @@ impl CnfBuilder {
         }
     }
 
-    /// Adds a normalized clause (deduplicated, tautologies dropped) to storage and
-    /// (if attached) to the live incremental solver. Keeps DIMACS and `nodus` LRAT IDs 1:1.
-    pub fn add_clause(&mut self, lits: &[Lit]) {
-        let Some(owned) = normalize_clause(lits) else {
-            return;
-        };
-        if owned.is_empty() {
+    #[inline]
+    fn push_normalized_slice(&mut self, lits: &[Lit]) {
+        if lits.is_empty() {
             self.unsat_trivial = true;
         }
         if let Some(ref mut s) = self.live_solver {
-            s.add_clause(&owned);
+            s.add_clause(lits);
         }
-        self.clauses.push(owned);
+        if self.store_clauses {
+            self.csr_lits.extend_from_slice(lits);
+            self.csr_offsets.push(self.csr_lits.len());
+        }
+        self.n_clauses += 1;
+    }
+
+    /// Adds a normalized clause (deduplicated, tautologies dropped) using zero-alloc
+    /// stack fast paths for lengths `<= 16`. Keeps DIMACS and `nodus` LRAT IDs 1:1.
+    pub fn add_clause(&mut self, lits: &[Lit]) {
+        match lits.len() {
+            0 => self.push_normalized_slice(&[]),
+            1 => self.add_unit(lits[0]),
+            2 => self.add_binary(lits[0], lits[1]),
+            3 => self.add_ternary(lits[0], lits[1], lits[2]),
+            n if n <= 16 => {
+                let mut buf = [Lit::pos(0); 16];
+                buf[..n].copy_from_slice(lits);
+                buf[..n].sort_unstable();
+                if buf[..n].windows(2).any(|w| w[0].code() == (w[1].code() ^ 1)) {
+                    return;
+                }
+                let mut len = 1usize;
+                for i in 1..n {
+                    if buf[i] != buf[len - 1] {
+                        buf[len] = buf[i];
+                        len += 1;
+                    }
+                }
+                self.push_normalized_slice(&buf[..len]);
+            }
+            _ => {
+                if let Some(owned) = normalize_clause(lits) {
+                    self.push_normalized_slice(&owned);
+                }
+            }
+        }
     }
 
     #[inline]
     pub fn add_unit(&mut self, a: Lit) {
-        self.add_clause(&[a]);
+        self.push_normalized_slice(&[a]);
     }
 
     #[inline]
     pub fn add_binary(&mut self, a: Lit, b: Lit) {
-        self.add_clause(&[a, b]);
+        let (x, y) = if a.code() <= b.code() { (a, b) } else { (b, a) };
+        if x.code() == (y.code() ^ 1) {
+            return;
+        }
+        if x == y {
+            self.push_normalized_slice(&[x]);
+        } else {
+            self.push_normalized_slice(&[x, y]);
+        }
     }
 
     #[inline]
     pub fn add_ternary(&mut self, a: Lit, b: Lit, c: Lit) {
-        self.add_clause(&[a, b, c]);
+        let (mut x, mut y, mut z) = (a, b, c);
+        if x.code() > y.code() {
+            std::mem::swap(&mut x, &mut y);
+        }
+        if y.code() > z.code() {
+            std::mem::swap(&mut y, &mut z);
+        }
+        if x.code() > y.code() {
+            std::mem::swap(&mut x, &mut y);
+        }
+        if x.code() == (y.code() ^ 1) || y.code() == (z.code() ^ 1) {
+            return;
+        }
+        let mut buf = [x, y, z];
+        let mut len = 1usize;
+        if y != x {
+            buf[len] = y;
+            len += 1;
+        }
+        if z != y {
+            buf[len] = z;
+            len += 1;
+        }
+        self.push_normalized_slice(&buf[..len]);
     }
 
-    /// Freezes a variable in the live solver so inprocessing preserves it (if needed).
+    /// Freezes a variable in the live solver so Gear-2 inprocessing preserves it.
+    #[inline]
     pub fn freeze_var(&mut self, lit: Lit) {
         if let Some(ref mut s) = self.live_solver {
             s.reserve_vars(self.n_vars);
+            s.freeze_var(lit.var());
+        }
+    }
+
+    /// Freezes a variable without re-checking `reserve_vars` (caller must call `sync_live_vars()` first).
+    #[inline]
+    pub fn freeze_var_unchecked(&mut self, lit: Lit) {
+        if let Some(ref mut s) = self.live_solver {
             s.freeze_var(lit.var());
         }
     }
@@ -335,9 +432,14 @@ impl CnfBuilder {
         if self.unsat_trivial {
             return (SolveStatus::Unsat, None, SolverStats::default(), 0.0, 0.0);
         }
-        solve_cnf_portfolio_timed(
+        debug_assert!(
+            self.store_clauses,
+            "solve_portfolio_timed requires store_clauses == true"
+        );
+        solve_csr_portfolio_timed(
             self.n_vars,
-            &self.clauses,
+            &self.csr_lits,
+            &self.csr_offsets,
             threads,
             pin,
             enable_sym_break,
@@ -351,6 +453,71 @@ impl Default for CnfBuilder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Solves a flat CSR CNF with `PortfolioSolver` (or 1T `Solver` when `threads == 1 && !enable_sym_break`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_csr_portfolio_timed(
+    n_vars: usize,
+    csr_lits: &[Lit],
+    csr_offsets: &[usize],
+    threads: usize,
+    pin: PinMode,
+    enable_sym_break: bool,
+    seed: u64,
+    budget: SolveBudget,
+) -> (SolveStatus, Option<Vec<bool>>, SolverStats, f64, f64) {
+    let mut base_cfg = SolverConfig::default();
+    base_cfg.seed = seed;
+    base_cfg.enable_sym_break = enable_sym_break;
+
+    let t0 = Instant::now();
+    if threads <= 1 && !enable_sym_break {
+        let mut solver = Solver::new(n_vars, base_cfg);
+        for w in csr_offsets.windows(2) {
+            solver.add_clause(&csr_lits[w[0]..w[1]]);
+        }
+        let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_solve = Instant::now();
+        let status = solver.solve(budget);
+        let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
+        let stats = solver.stats();
+        let model = if status == SolveStatus::Sat {
+            let mut m = Vec::with_capacity(n_vars);
+            for v in 0..n_vars {
+                m.push(solver.value(Lit::pos(v as u32)).unwrap_or(false));
+            }
+            Some(m)
+        } else {
+            None
+        };
+        return (status, model, stats, init_ms, solve_ms);
+    }
+
+    let pcfg = PortfolioConfig {
+        threads: threads.max(1),
+        pin,
+        base_config: base_cfg,
+    };
+    let mut psolver = PortfolioSolver::new(n_vars, pcfg);
+    for w in csr_offsets.windows(2) {
+        psolver.add_clause(&csr_lits[w[0]..w[1]]);
+    }
+    let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t_solve = Instant::now();
+    let status = psolver.solve(budget);
+    let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
+    let stats = psolver.stats();
+    let model = if status == SolveStatus::Sat {
+        let mut m = Vec::with_capacity(n_vars);
+        for v in 0..n_vars {
+            m.push(psolver.value(Lit::pos(v as u32)).unwrap_or(false));
+        }
+        Some(m)
+    } else {
+        None
+    };
+    (status, model, stats, init_ms, solve_ms)
 }
 
 /// Solves a standalone CNF with `nodus::PortfolioSolver` (or 1T `Solver` when `threads == 1`).

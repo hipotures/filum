@@ -576,6 +576,34 @@ impl WindowTopology {
         }
         cl
     }
+
+    /// Freezes topology variables referenced across incremental CEGAR rounds so Gear-2 BVE
+    /// never eliminates and restores them via `recon_stack` scans.
+    fn freeze_vars(&self, cnf: &mut CnfBuilder) {
+        cnf.sync_live_vars();
+        for &lit in &self.all_gate_lits {
+            cnf.freeze_var_unchecked(lit);
+        }
+        for seg in &self.segments {
+            match seg {
+                EncodedSegment::Slots { wire_unused, .. } => {
+                    for row in wire_unused {
+                        for &lit in row {
+                            cnf.freeze_var_unchecked(lit);
+                        }
+                    }
+                }
+                EncodedSegment::Layers { unused, .. } => {
+                    for row in unused {
+                        for &lit in row {
+                            cnf.freeze_var_unchecked(lit);
+                        }
+                    }
+                }
+                EncodedSegment::Fixed(_) => {}
+            }
+        }
+    }
 }
 
 /// Computes which pairs `(i, j)` can fire (`v[i]==1 && v[j]==0`) for at least one `v in op_vectors`.
@@ -994,6 +1022,7 @@ fn add_original_window_blocking_clause(
 }
 
 /// Encodes one CEGAR test vector `x in O(P)` through `M' o S` with exact suffix equivalence!
+/// Uses fixed stack arrays for `n <= 32` to eliminate per-slot/per-layer heap allocations.
 fn encode_window_vector(
     cnf: &mut CnfBuilder,
     topo: &WindowTopology,
@@ -1001,19 +1030,21 @@ fn encode_window_vector(
     x: u32,
 ) {
     let n = topo.n;
+    debug_assert!(n <= 32, "encode_window_vector stack buffer supports n <= 32");
     let weight = x.count_ones() as usize;
-    let mut wires: Vec<Signal> = (0..n)
-        .map(|i| Signal::Const(((x >> i) & 1) != 0))
-        .collect();
+    let mut wires_buf = [Signal::Const(false); 32];
+    for (i, slot) in wires_buf[..n].iter_mut().enumerate() {
+        *slot = Signal::Const(((x >> i) & 1) != 0);
+    }
 
     for seg in &topo.segments {
         match seg {
             EncodedSegment::Fixed(c) => {
                 let i = c.i as usize;
                 let j = c.j as usize;
-                let (lo, hi) = encode_comparator_fixed_signal(cnf, wires[i], wires[j]);
-                wires[i] = lo;
-                wires[j] = hi;
+                let (lo, hi) = encode_comparator_fixed_signal(cnf, wires_buf[i], wires_buf[j]);
+                wires_buf[i] = lo;
+                wires_buf[j] = hi;
             }
             EncodedSegment::Slots {
                 slot_lits,
@@ -1021,8 +1052,8 @@ fn encode_window_vector(
                 wire_unused,
             } => {
                 for (t, choices) in slot_lits.iter().enumerate() {
-                    let mut next_wires = wires.clone();
-                    let mut touched = vec![false; n];
+                    let mut next_wires = wires_buf;
+                    let mut touched = [false; 32];
                     for &(c, _) in choices {
                         touched[c.i as usize] = true;
                         touched[c.j as usize] = true;
@@ -1042,7 +1073,7 @@ fn encode_window_vector(
                             encode_passthrough_guarded_signal(
                                 cnf,
                                 wire_unused[t][local_idx],
-                                wires[wi],
+                                wires_buf[wi],
                                 out_w,
                             );
                         }
@@ -1055,17 +1086,22 @@ fn encode_window_vector(
                         if let (Signal::Var(oi), Signal::Var(oj)) = (next_wires[ci], next_wires[cj])
                         {
                             encode_comparator_guarded_signal(
-                                cnf, gl, wires[ci], wires[cj], oi, oj,
+                                cnf,
+                                gl,
+                                wires_buf[ci],
+                                wires_buf[cj],
+                                oi,
+                                oj,
                             );
                         }
                     }
 
-                    wires = next_wires;
+                    wires_buf = next_wires;
                 }
             }
             EncodedSegment::Layers { layer_lits, unused } => {
                 for (l, choices) in layer_lits.iter().enumerate() {
-                    let mut next_wires = wires.clone();
+                    let mut next_wires = wires_buf;
                     for &w in &topo.active_wires {
                         next_wires[w as usize] = Signal::Var(cnf.new_var());
                     }
@@ -1075,7 +1111,12 @@ fn encode_window_vector(
                         let wi = w as usize;
                         let local = topo.wire_to_local[wi].expect("active wire mapped");
                         if let Signal::Var(out_w) = next_wires[wi] {
-                            encode_passthrough_guarded_signal(cnf, unused[l][local], wires[wi], out_w);
+                            encode_passthrough_guarded_signal(
+                                cnf,
+                                unused[l][local],
+                                wires_buf[wi],
+                                out_w,
+                            );
                         }
                     }
 
@@ -1086,19 +1127,24 @@ fn encode_window_vector(
                         if let (Signal::Var(oi), Signal::Var(oj)) = (next_wires[ci], next_wires[cj])
                         {
                             encode_comparator_guarded_signal(
-                                cnf, gl, wires[ci], wires[cj], oi, oj,
+                                cnf,
+                                gl,
+                                wires_buf[ci],
+                                wires_buf[cj],
+                                oi,
+                                oj,
                             );
                         }
                     }
 
-                    wires = next_wires;
+                    wires_buf = next_wires;
                 }
             }
         }
     }
 
     // Crucial optimization: chain fixed suffix S unconditionally with constant folding!
-    encode_fixed_suffix_and_assert_sorted(cnf, &mut wires, suffix, weight);
+    encode_fixed_suffix_and_assert_sorted(cnf, &mut wires_buf[..n], suffix, weight);
 }
 
 /// Runs Exact Window SAT-LNS on a single window geometry of `net`.
@@ -1245,9 +1291,13 @@ pub fn optimize_window_with_options(
     let mut solver_cfg = SolverConfig::default();
     solver_cfg.seed = cfg.seed;
     solver_cfg.enable_sym_break = false;
-    let mut cnf = CnfBuilder::with_incremental_solver(solver_cfg);
+    // Skip storing CSR clause mirror during pure 1T incremental solves (no portfolio escalation).
+    let store_clauses = cfg.portfolio_threads > 1;
+    let mut cnf = CnfBuilder::with_incremental_solver_opt(solver_cfg, store_clauses);
 
     let topo = build_window_topology(&mut cnf, &win, cfg, &pair_info);
+    // Freeze topology literals so Gear-2 BVE never eliminates & restores them via recon_stack scans.
+    topo.freeze_vars(&mut cnf);
 
     // Seed initial hard vectors: prioritize vectors in O(P) that `P o S` fails on!
     let mut tested_set: HashSet<u32> = HashSet::new();

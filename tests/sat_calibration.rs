@@ -9,10 +9,12 @@ use std::path::PathBuf;
 use sortnet::baselines::load_known_best_json;
 use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
 use sortnet::lns_sat::{
-    LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry, optimize_window,
+    LnsBatchConfig, LnsConfig, LnsMode, LnsStatus, LnsWorkItem, WindowEncoding, WindowGeometry,
+    estimate_window_difficulty, optimize_window, run_lns_batch,
 };
 use sortnet::network::{Comparator, Network};
 use sortnet::sat_common::{is_valid_non_trivial_window, lrat_check_binary};
+use sortnet::topology::SchedMode;
 use sortnet::verifier::{verify_exhaustive_scalar, verify_exhaustive_swar};
 
 fn assert_fully_valid(net: &Network, label: &str) {
@@ -388,4 +390,135 @@ fn calibrate_wire_subset_crossing_gates_sound() {
         res.telemetry.conflicts,
         res.telemetry.total_solve_ms
     );
+}
+
+#[test]
+fn calibrate_cnf_builder_stack_normalize_and_csr() {
+    use nodus::Lit;
+    use sortnet::sat_common::{CnfBuilder, normalize_clause};
+
+    let mut cnf = CnfBuilder::new();
+    let v: Vec<Lit> = (0..18).map(|_| cnf.new_var()).collect();
+
+    // Unit, binary dup, binary tautology
+    cnf.add_unit(v[0]);
+    cnf.add_binary(v[1], v[1]);
+    cnf.add_binary(v[2], !v[2]);
+    cnf.add_binary(!v[3], v[2]);
+
+    // Ternary tautology, dup, normal
+    cnf.add_ternary(v[4], !v[4], v[5]);
+    cnf.add_ternary(v[5], v[5], !v[5]);
+    cnf.add_ternary(v[6], v[4], v[6]);
+    cnf.add_ternary(v[7], v[5], v[6]);
+
+    // Stack len 4..=16 and heap len > 16
+    let c8 = vec![v[3], v[1], v[3], v[5], v[2], v[4], v[1], v[6]];
+    cnf.add_clause(&c8);
+    let c8_taut = vec![v[3], v[1], !v[3], v[5], v[2], v[4], v[7], v[6]];
+    cnf.add_clause(&c8_taut);
+    let c18: Vec<Lit> = v.iter().rev().copied().collect();
+    cnf.add_clause(&c18);
+
+    let got = cnf.export_clauses();
+    let expected: Vec<Vec<Lit>> = [
+        vec![v[0]],
+        vec![v[1], v[1]],
+        vec![v[2], !v[2]],
+        vec![!v[3], v[2]],
+        vec![v[4], !v[4], v[5]],
+        vec![v[5], v[5], !v[5]],
+        vec![v[6], v[4], v[6]],
+        vec![v[7], v[5], v[6]],
+        c8,
+        c8_taut,
+        c18,
+    ]
+    .iter()
+    .filter_map(|c| normalize_clause(c))
+    .collect();
+
+    assert_eq!(got, expected);
+    assert_eq!(cnf.num_clauses(), expected.len());
+}
+
+#[test]
+fn calibrate_batch_lpt_unsat_parity() {
+    let baselines_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("baselines/known_best.json");
+    let entries = load_known_best_json(&baselines_path).expect("load baselines/known_best.json");
+    let n14 = entries
+        .iter()
+        .find(|e| e.id == "N14L51D10")
+        .expect("N14L51D10 baseline present")
+        .network
+        .clone();
+
+    let geoms = vec![
+        WindowGeometry::LayerSlice {
+            start_layer: 7,
+            num_layers: 3,
+        },
+        WindowGeometry::LayerSlice {
+            start_layer: 6,
+            num_layers: 3,
+        },
+        WindowGeometry::LayerSlice {
+            start_layer: 6,
+            num_layers: 4,
+        },
+        WindowGeometry::LayerSlice {
+            start_layer: 5,
+            num_layers: 3,
+        },
+    ];
+    let base_cfg = LnsConfig {
+        mode: LnsMode::ReduceSize { target_drop: 1 },
+        encoding: WindowEncoding::Layer,
+        initial_seeds: 32,
+        batch_size: 16,
+        max_cegar_rounds: 30,
+        round_timeout_ms: 5_000,
+        portfolio_threads: 1,
+        portfolio_timeout_ms: 5_000,
+        window_timeout_ms: 5_000,
+        use_sym_break: false,
+        ..LnsConfig::default()
+    };
+
+    let items: Vec<LnsWorkItem> = geoms
+        .iter()
+        .enumerate()
+        .map(|(i, g)| LnsWorkItem {
+            orig_index: i,
+            geom: g.clone(),
+            extra_layers: 0,
+            self_dual: false,
+            seed: 0xA200 + i as u64 * 97,
+            priority_hint: estimate_window_difficulty(&n14, g, 0),
+        })
+        .collect();
+    let bcfg = LnsBatchConfig {
+        sched: SchedMode::Flat16,
+        sat_workers: 4,
+        stage1_timeout_ms: Some(5_000),
+        stage2_escalate: false,
+        stage2_threads: 1,
+        stage2_timeout_ms: None,
+        lpt_sort: true,
+        stop_on_first_hit: false,
+        base_cfg: base_cfg.clone(),
+    };
+    let br = run_lns_batch(&n14, &items, &bcfg, None);
+    assert_eq!(br.results.len(), geoms.len());
+
+    for (i, item) in items.iter().enumerate() {
+        let mut scfg = base_cfg.clone();
+        scfg.seed = item.seed;
+        let seq = optimize_window(&n14, &item.geom, &scfg);
+        assert_eq!(
+            br.results[i].status, seq.status,
+            "batch vs sequential status mismatch on window {i}"
+        );
+        assert_eq!(br.results[i].status, LnsStatus::Unsat);
+    }
 }

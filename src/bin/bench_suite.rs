@@ -374,6 +374,7 @@ fn run_single_s1(
     window_timeout_ms: u64,
     round_timeout_ms: u64,
     portfolio_threads: usize,
+    use_sym_break: bool,
 ) -> Result<S1Row, String> {
     let net = &find_baseline(catalog, w.target).network;
     let geom = WindowGeometry::LayerSlice {
@@ -393,7 +394,7 @@ fn run_single_s1(
         portfolio_pin: PinMode::Off,
         portfolio_timeout_ms: window_timeout_ms,
         window_timeout_ms,
-        use_sym_break: true,
+        use_sym_break,
         seed: 0xB34C_0000u64.wrapping_add((w.idx as u64).wrapping_mul(97)),
     };
     let t0 = Instant::now();
@@ -478,6 +479,7 @@ fn run_s1(
     group_filter: Option<&str>,
     deadline_ms: Option<u64>,
     quiet_csv: bool,
+    use_sym_break: bool,
 ) -> Result<(), String> {
     let mut windows = build_s1_windows();
     if let Some(gf) = group_filter {
@@ -495,7 +497,14 @@ fn run_s1(
             {
                 break;
             }
-            let r = run_single_s1(w, catalog, window_timeout_ms, round_timeout_ms, 16)?;
+            let r = run_single_s1(
+                w,
+                catalog,
+                window_timeout_ms,
+                round_timeout_ms,
+                16,
+                use_sym_break,
+            )?;
             rows.push(r);
         }
     } else {
@@ -578,7 +587,14 @@ fn run_s1(
                         break;
                     }
                     let i = order[pos];
-                    let r = run_single_s1(&wins[i], &cat, window_timeout_ms, rt_ms, port_threads)?;
+                    let r = run_single_s1(
+                        &wins[i],
+                        &cat,
+                        window_timeout_ms,
+                        rt_ms,
+                        port_threads,
+                        use_sym_break,
+                    )?;
                     local.push(r);
                 }
                 let done_ms = wall_t0.elapsed().as_secs_f64() * 1000.0;
@@ -614,8 +630,14 @@ fn run_s1(
                 let widx = rows[ri].idx;
                 let w = &windows[widx];
                 let prev_wall = rows[ri].wall_ms;
-                let mut r2 =
-                    run_single_s1(w, catalog, window_timeout_ms, round_timeout_ms, s2_threads)?;
+                let mut r2 = run_single_s1(
+                    w,
+                    catalog,
+                    window_timeout_ms,
+                    round_timeout_ms,
+                    s2_threads,
+                    use_sym_break,
+                )?;
                 r2.wall_ms += prev_wall;
                 rows[ri] = r2;
             }
@@ -696,6 +718,7 @@ fn run_s2_mode(
     mode: &str,
     out_dir: &Path,
     catalog: &[BaselineEntry],
+    use_sym_break: bool,
 ) -> Result<(), String> {
     let (threads, lns_rt_ms, cegar_rt_ms) = match mode {
         "1t" => (1usize, 12_000u64, 15_000u64),
@@ -744,7 +767,7 @@ fn run_s2_mode(
             portfolio_pin: PinMode::Off,
             portfolio_timeout_ms: 12_000,
             window_timeout_ms: 12_000,
-            use_sym_break: true,
+            use_sym_break,
             seed: 0x5200_0000u64 + idx as u64 * 97,
         };
         let cs = CpuSampler::start();
@@ -809,7 +832,7 @@ fn run_s2_mode(
         cfg.portfolio_pin = PinMode::Off;
         cfg.portfolio_timeout_ms = 15_000;
         cfg.total_timeout_ms = 15_000;
-        cfg.use_sym_break = true;
+        cfg.use_sym_break = use_sym_break;
         cfg.seed = seed;
 
         let cs = CpuSampler::start();
@@ -1002,6 +1025,7 @@ fn main() {
     let mut deadline_ms: Option<u64> = None;
     let mut no_spawn = false;
     let mut quiet_csv = false;
+    let mut use_sym_break = true;
 
     let mut i = 1;
     while i < args.len() {
@@ -1050,6 +1074,10 @@ fn main() {
                 quiet_csv = true;
                 i += 1;
             }
+            "--no-sym-break" => {
+                use_sym_break = false;
+                i += 1;
+            }
             other => {
                 eprintln!("Unknown argument: {other}");
                 std::process::exit(2);
@@ -1074,6 +1102,7 @@ fn main() {
                         group_filter.as_deref(),
                         deadline_ms,
                         quiet_csv,
+                        use_sym_break,
                     )
                 })
             }
@@ -1082,13 +1111,16 @@ fn main() {
             if mode == "all" {
                 let mut r = Ok(());
                 for m in ["1t", "8t-ccd0", "8t-ccd1", "16t-phys"] {
-                    let sub_args = vec![
+                    let mut sub_args = vec![
                         "--tag".into(), tag.clone(),
                         "--suite".into(), "s2".into(),
                         "--mode".into(), m.into(),
                         "--out-dir".into(), out_dir.display().to_string(),
                         "--baselines-dir".into(), baselines_dir.display().to_string(),
                     ];
+                    if !use_sym_break {
+                        sub_args.push("--no-sym-break".into());
+                    }
                     r = spawn_self_pinned(mode_mask(m), &sub_args);
                     if r.is_err() {
                         break;
@@ -1099,7 +1131,7 @@ fn main() {
                 spawn_self_pinned(mode_mask(&mode), &raw_args)
             } else {
                 load_baselines_dir(&baselines_dir)
-                    .and_then(|cat| run_s2_mode(&tag, &mode, &out_dir, &cat))
+                    .and_then(|cat| run_s2_mode(&tag, &mode, &out_dir, &cat, use_sym_break))
             }
         }
         "s3" => {
