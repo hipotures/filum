@@ -296,6 +296,7 @@ pub struct VisualisPublisher {
     def_kind: DefinitionKind,
     def_published: bool,
     cadence: Duration,
+    run_budget_secs: Option<f64>,
     last_publish: Option<Instant>,
     start_instant: Instant,
     emitted_count: u64,
@@ -333,6 +334,7 @@ impl VisualisPublisher {
             def_kind,
             def_published: false,
             cadence: Duration::from_secs_f64(config.cadence_secs.max(1.0)),
+            run_budget_secs: None,
             last_publish: None,
             start_instant: Instant::now(),
             emitted_count: 0,
@@ -350,11 +352,21 @@ impl VisualisPublisher {
             def_kind: DefinitionKind::Standard,
             def_published: false,
             cadence: Duration::from_secs_f64(DEFAULT_PUBLISH_CADENCE_SECS),
+            run_budget_secs: None,
             last_publish: None,
             start_instant: Instant::now(),
             emitted_count: 0,
             bytes_written: 0,
             buffer: MeasurementPayload::default(),
+        }
+    }
+
+    /// Sets the planned wall-time budget (`run.budget_s` in Visualis v1 definition).
+    ///
+    /// Must be called before [`Self::init`] so the immutable definition includes the progress bar budget.
+    pub fn set_run_budget(&mut self, budget_secs: f64) {
+        if budget_secs.is_finite() && budget_secs > 0.0 && budget_secs <= 315_360_000.0 {
+            self.run_budget_secs = Some(budget_secs);
         }
     }
 
@@ -417,13 +429,24 @@ impl VisualisPublisher {
         fs::create_dir_all(&pend_dir)
             .map_err(|e| format!("failed to create {}: {e}", pend_dir.display()))?;
 
+        let cadence_s = self.cadence.as_secs_f64().clamp(1.0, 86_400.0);
         let def_json = match self.def_kind {
-            DefinitionKind::Standard => {
-                build_definition_v1(&self.experiment_id, title, description, session)?
-            }
-            DefinitionKind::Marathon => {
-                build_marathon_definition_v1(&self.experiment_id, title, description, session)?
-            }
+            DefinitionKind::Standard => build_definition_v1(
+                &self.experiment_id,
+                title,
+                description,
+                session,
+                self.run_budget_secs,
+                Some(cadence_s),
+            )?,
+            DefinitionKind::Marathon => build_marathon_definition_v1(
+                &self.experiment_id,
+                title,
+                description,
+                session,
+                self.run_budget_secs,
+                Some(cadence_s),
+            )?,
         };
         if def_json.len() > MAX_VISUALIS_DOC_BYTES {
             return Err(format!("definition exceeds 1 MiB limit ({} bytes)", def_json.len()));
@@ -867,13 +890,39 @@ fn format_session_json(session: Option<&SessionMeta>) -> Result<String, String> 
     }
 }
 
+fn format_run_json(budget_s: Option<f64>, cadence_s: Option<f64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(b) = budget_s
+        && b.is_finite()
+        && b > 0.0
+        && b <= 315_360_000.0
+    {
+        parts.push(format!("\"budget_s\": {b:.1}"));
+    }
+    if let Some(c) = cadence_s
+        && c.is_finite()
+        && c > 0.0
+        && c <= 86_400.0
+    {
+        parts.push(format!("\"cadence_s\": {c:.1}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("  \"run\": {{{}}},\n", parts.join(", "))
+    }
+}
+
 fn build_definition_v1(
     experiment_id: &str,
     title: &str,
     description: &str,
     session: Option<&SessionMeta>,
+    budget_s: Option<f64>,
+    cadence_s: Option<f64>,
 ) -> Result<String, String> {
     let session_json = format_session_json(session)?;
+    let run_json = format_run_json(budget_s, cadence_s);
 
     Ok(format!(
         r#"{{
@@ -882,7 +931,7 @@ fn build_definition_v1(
   "version": 1,
   "title": {title},
   "description": {desc},
-{session_json}  "datasets": [
+{session_json}{run_json}  "datasets": [
     {{
       "id": "scoreboard",
       "mode": "snapshot",
@@ -1156,6 +1205,7 @@ fn build_definition_v1(
         title = json_escape(title),
         desc = json_escape(description),
         session_json = session_json,
+        run_json = run_json,
     ))
 }
 
@@ -1164,8 +1214,11 @@ fn build_marathon_definition_v1(
     title: &str,
     description: &str,
     session: Option<&SessionMeta>,
+    budget_s: Option<f64>,
+    cadence_s: Option<f64>,
 ) -> Result<String, String> {
     let session_json = format_session_json(session)?;
+    let run_json = format_run_json(budget_s, cadence_s);
 
     Ok(format!(
         r#"{{
@@ -1174,7 +1227,7 @@ fn build_marathon_definition_v1(
   "version": 1,
   "title": {title},
   "description": {desc},
-{session_json}  "datasets": [
+{session_json}{run_json}  "datasets": [
     {{
       "id": "scoreboard",
       "mode": "snapshot",
@@ -1566,6 +1619,7 @@ fn build_marathon_definition_v1(
         title = json_escape(title),
         desc = json_escape(description),
         session_json = session_json,
+        run_json = run_json,
     ))
 }
 
@@ -1871,7 +1925,11 @@ mod tests {
             None,
         )
         .unwrap();
+        pub_v.set_run_budget(300.0);
         pub_v.init("mar test", "test", None, None).unwrap();
+        let def_txt = fs::read_to_string(dir.join("sortnet-mar-test/definitions/00000001.json")).unwrap();
+        assert!(def_txt.contains("\"budget_s\": 300.0"));
+        assert!(def_txt.contains("\"cadence_s\": 3.0"));
         let now = now_utc_rfc3339();
         pub_v.record_marathon_progress(MarathonProgressPoint {
             time: now.clone(),

@@ -82,6 +82,7 @@ fn init_marathon_telemetry(
     title: &str,
     description: &str,
     cadence_secs: f64,
+    budget_secs: f64,
 ) -> (A2Runtime, VisualisPublisher) {
     let spool_override = parse_flag_value(args, "--visualis-spool").map(PathBuf::from);
     let session_dir = parse_flag_value(args, "--session-dir").map(PathBuf::from);
@@ -110,6 +111,7 @@ fn init_marathon_telemetry(
         eprintln!("visualis init error: {e}");
         process::exit(1);
     });
+    publisher.set_run_budget(budget_secs);
     if let Err(e) = publisher.init(title, description, session.as_ref(), Some(&a2)) {
         eprintln!("visualis definition error: {e}");
         process::exit(1);
@@ -820,6 +822,7 @@ fn cmd_lns(args: &[String]) {
             &format!("sortnet split-ccd marathon {label}"),
             "Heterogeneous CCD1 SWAR evolver + CCD0 8x1T incremental CEGAR SAT-LNS marathon",
             telemetry_secs,
+            secs as f64,
         );
         check_a2_or_exit(&a2, &mut telemetry, "marathon");
 
