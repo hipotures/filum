@@ -30,10 +30,13 @@ use crate::network::{
     Comparator, MAX_BITSET_N, Network, compute_depth, compute_layers, is_sorted_bits,
 };
 use crate::sat_common::{
-    CnfBuilder, SatTelemetry, Signal, dual_vector, encode_at_most_k_sinz,
-    encode_comparator_fixed_signal, encode_comparator_guarded_signal, encode_exactly_one,
-    encode_fixed_suffix_and_assert_sorted, encode_passthrough_guarded_signal, is_slice_self_dual,
-    mirror_comparator, propagate_fixed_u32, select_diverse_vectors,
+    CnfBuilder, MonotonePolarity, SatTelemetry, Signal, dual_vector, encode_at_least_k_totalizer,
+    encode_at_most_k_sinz, encode_comparator_fixed_signal, encode_comparator_fixed_signal_monotone,
+    encode_comparator_guarded_signal, encode_comparator_guarded_signal_monotone,
+    encode_exactly_one, encode_fixed_suffix_and_assert_sorted,
+    encode_fixed_suffix_and_assert_sorted_monotone, encode_passthrough_guarded_signal,
+    encode_passthrough_guarded_signal_monotone, is_slice_self_dual, mirror_comparator,
+    propagate_fixed_u32, select_diverse_vectors,
 };
 use crate::topology::{CpuTopology, SchedMode, ScopedAffinity, pin_current_thread_to_cpu};
 use crate::verifier::{collect_failing_inputs_diverse, verify_exhaustive_swar_comparators};
@@ -111,6 +114,14 @@ pub struct LnsConfig {
     pub adaptive_cutoff: bool,
     /// Enable sound layer-1 dead-on-entry propagation (`(!has_l0_max[a] && !has_l0_min[b]) => !g1(a,b)`).
     pub use_l1_dead_prop: bool,
+    /// Use exact one-sided monotone gate encoding (`3` clauses/comparator vs `6`).
+    pub use_monotone_encoding: bool,
+    /// When `Some(gate_ms)` in pure 1T Layer `ReduceSize { target_drop: 1 }` mode, if Phase A
+    /// proves `<= k-1` UNSAT within `gate_ms` due to the cardinality assumption, flip one
+    /// assumption to `<= k` + 1 short blocking clause inside the same warm solver to seek a neutral jump.
+    pub warm_neutral_after_unsat_ms: Option<u64>,
+    /// Budget (ms) for the warm Phase-B neutral jump after a fast Phase-A UNSAT.
+    pub warm_neutral_budget_ms: u64,
 }
 
 impl Default for LnsConfig {
@@ -134,6 +145,9 @@ impl Default for LnsConfig {
             max_round_conflicts: None,
             adaptive_cutoff: false,
             use_l1_dead_prop: true,
+            use_monotone_encoding: true,
+            warm_neutral_after_unsat_ms: None,
+            warm_neutral_budget_ms: 300,
         }
     }
 }
@@ -550,6 +564,12 @@ struct WindowTopology {
     wire_to_local: Vec<Option<usize>>,
     segments: Vec<EncodedSegment>,
     all_gate_lits: Vec<Lit>,
+    /// Optional primary assumption literal from `Dual-Totalizer` (`sum(u) >= s_primary`).
+    card_assump_primary: Option<Lit>,
+    /// Optional relaxed assumption literal for warm Phase-B neutral jump (`sum(u) >= s_neutral`).
+    card_assump_neutral: Option<Lit>,
+    /// True when warm Phase-B relaxation (`reduce -> neutral`) is armed on this topology.
+    card_warm_neutral_armed: bool,
 }
 
 impl WindowTopology {
@@ -616,6 +636,12 @@ impl WindowTopology {
                 EncodedSegment::Fixed(_) => {}
             }
         }
+        if let Some(lit) = self.card_assump_primary {
+            cnf.freeze_var_unchecked(lit);
+        }
+        if let Some(lit) = self.card_assump_neutral {
+            cnf.freeze_var_unchecked(lit);
+        }
     }
 }
 
@@ -664,10 +690,10 @@ fn build_window_topology(
 
     let mut segments = Vec::with_capacity(win.segments.len());
     let mut all_gate_lits = Vec::new();
-    // For compact exact Layer-form Sinz cardinality:
-    //   standard mode: sum(!u) == 2 * (#gates) <= 2 * target_k
-    //   self-dual mode: sum(!u_orbit) == #gates <= target_k (up to 19x fewer Sinz vars!)
-    let mut layer_active_u_lits: Vec<Lit> = Vec::new();
+    // For compact exact Layer-form Dual-Totalizer cardinality:
+    //   standard mode: sum(u) == N - 2 * (#gates) >= N - 2 * target_k
+    //   self-dual mode: sum(u_orbit) == N_o - #gates >= N_o - target_k
+    let mut layer_u_lits: Vec<Lit> = Vec::new();
     let mut pair_fires_map = vec![vec![true; n]; n];
     for &(c, fires) in pair_info {
         pair_fires_map[c.i as usize][c.j as usize] = fires;
@@ -795,7 +821,7 @@ fn build_window_topology(
                             if win.self_dual && n % 2 == 1 && wi == n / 2 {
                                 cnf.add_unit(ulit);
                             } else {
-                                layer_active_u_lits.push(!ulit);
+                                layer_u_lits.push(ulit);
                             }
                         }
                     }
@@ -985,30 +1011,52 @@ fn build_window_topology(
     }
 
     // Global exact size cap:
-    // - Pure Layer form: compact Sinz on active-wire literals (!u) -> 4.75x..19x smaller & faster BCP!
-    // - Multi-run Slot fallback: Sinz on gate literals.
-    if win.use_layer_form && !multiple_mutable && !layer_active_u_lits.is_empty() {
-        let bound = if win.self_dual {
-            win.target_k
-        } else {
-            win.target_k.saturating_mul(2)
-        };
-        if bound < layer_active_u_lits.len() {
-            encode_at_most_k_sinz(cnf, &layer_active_u_lits, bound);
-        }
-    } else if (win.use_layer_form || multiple_mutable) && win.target_k < all_gate_lits.len() {
-        if win.use_layer_form && !layer_active_u_lits.is_empty() {
-            let bound = if win.self_dual {
-                win.target_k
+    // - Pure Layer form: compact Dual-Totalizer on idle-wire literals `sum(u) >= slack`
+    //   (3.2x..11.1x fewer vars/clauses than Sinz on active wires, O(log n) propagation depth,
+    //   and supports zero-rebuild assumption-based `reduce -> neutral` relaxation).
+    // - Slot fallback: Sinz on gate literals.
+    let mut card_assump_primary: Option<Lit> = None;
+    let mut card_assump_neutral: Option<Lit> = None;
+    let mut card_warm_neutral_armed = false;
+
+    if win.use_layer_form && !layer_u_lits.is_empty() {
+        let n_u = layer_u_lits.len();
+        let req_idle = |max_gates: usize| -> usize {
+            let active_cap = if win.self_dual {
+                max_gates
             } else {
-                win.target_k.saturating_mul(2)
+                max_gates.saturating_mul(2)
             };
-            if bound < layer_active_u_lits.len() {
-                encode_at_most_k_sinz(cnf, &layer_active_u_lits, bound);
+            n_u.saturating_sub(active_cap)
+        };
+        let s_primary = req_idle(win.target_k);
+        let want_warm_neutral = cfg.warm_neutral_after_unsat_ms.is_some()
+            && cfg.portfolio_threads <= 1
+            && !multiple_mutable
+            && matches!(cfg.mode, LnsMode::ReduceSize { target_drop: 1 });
+
+        if want_warm_neutral && s_primary > 0 {
+            let s_neutral = req_idle(win.window_k);
+            let tot = encode_at_least_k_totalizer(cnf, &layer_u_lits, s_primary);
+            if s_primary <= tot.len() {
+                card_assump_primary = Some(tot[s_primary - 1]);
+                card_assump_neutral =
+                    (s_neutral > 0 && s_neutral <= tot.len()).then(|| tot[s_neutral - 1]);
+                card_warm_neutral_armed = true;
+            } else {
+                // Unreachable unless target_k was invalid; fall back to permanent UNSAT.
+                cnf.add_clause(&[]);
             }
-        } else {
-            encode_at_most_k_sinz(cnf, &all_gate_lits, win.target_k);
+        } else if s_primary > 0 {
+            let tot = encode_at_least_k_totalizer(cnf, &layer_u_lits, s_primary);
+            if s_primary <= tot.len() {
+                cnf.add_unit(tot[s_primary - 1]);
+            } else {
+                cnf.add_clause(&[]);
+            }
         }
+    } else if (!win.use_layer_form || multiple_mutable) && win.target_k < all_gate_lits.len() {
+        encode_at_most_k_sinz(cnf, &all_gate_lits, win.target_k);
     }
 
     // In NeutralJump mode, forbid the exact original comparator sequence (if representable).
@@ -1022,6 +1070,9 @@ fn build_window_topology(
         wire_to_local,
         segments,
         all_gate_lits,
+        card_assump_primary,
+        card_assump_neutral,
+        card_warm_neutral_armed,
     }
 }
 
@@ -1082,10 +1133,16 @@ fn encode_window_vector(
     topo: &WindowTopology,
     suffix: &[Comparator],
     x: u32,
+    use_monotone: bool,
 ) {
     let n = topo.n;
     debug_assert!(n <= 32, "encode_window_vector stack buffer supports n <= 32");
     let weight = x.count_ones() as usize;
+    let pol = if weight * 2 >= n {
+        MonotonePolarity::Upper
+    } else {
+        MonotonePolarity::Lower
+    };
     let mut wires_buf = [Signal::Const(false); 32];
     for (i, slot) in wires_buf[..n].iter_mut().enumerate() {
         *slot = Signal::Const(((x >> i) & 1) != 0);
@@ -1096,7 +1153,11 @@ fn encode_window_vector(
             EncodedSegment::Fixed(c) => {
                 let i = c.i as usize;
                 let j = c.j as usize;
-                let (lo, hi) = encode_comparator_fixed_signal(cnf, wires_buf[i], wires_buf[j]);
+                let (lo, hi) = if use_monotone {
+                    encode_comparator_fixed_signal_monotone(cnf, wires_buf[i], wires_buf[j], pol)
+                } else {
+                    encode_comparator_fixed_signal(cnf, wires_buf[i], wires_buf[j])
+                };
                 wires_buf[i] = lo;
                 wires_buf[j] = hi;
             }
@@ -1124,12 +1185,22 @@ fn encode_window_vector(
                     for (local_idx, &w) in topo.active_wires.iter().enumerate() {
                         let wi = w as usize;
                         if let Signal::Var(out_w) = next_wires[wi] {
-                            encode_passthrough_guarded_signal(
-                                cnf,
-                                wire_unused[t][local_idx],
-                                wires_buf[wi],
-                                out_w,
-                            );
+                            if use_monotone {
+                                encode_passthrough_guarded_signal_monotone(
+                                    cnf,
+                                    wire_unused[t][local_idx],
+                                    wires_buf[wi],
+                                    out_w,
+                                    pol,
+                                );
+                            } else {
+                                encode_passthrough_guarded_signal(
+                                    cnf,
+                                    wire_unused[t][local_idx],
+                                    wires_buf[wi],
+                                    out_w,
+                                );
+                            }
                         }
                     }
 
@@ -1139,14 +1210,26 @@ fn encode_window_vector(
                         let cj = c.j as usize;
                         if let (Signal::Var(oi), Signal::Var(oj)) = (next_wires[ci], next_wires[cj])
                         {
-                            encode_comparator_guarded_signal(
-                                cnf,
-                                gl,
-                                wires_buf[ci],
-                                wires_buf[cj],
-                                oi,
-                                oj,
-                            );
+                            if use_monotone {
+                                encode_comparator_guarded_signal_monotone(
+                                    cnf,
+                                    gl,
+                                    wires_buf[ci],
+                                    wires_buf[cj],
+                                    oi,
+                                    oj,
+                                    pol,
+                                );
+                            } else {
+                                encode_comparator_guarded_signal(
+                                    cnf,
+                                    gl,
+                                    wires_buf[ci],
+                                    wires_buf[cj],
+                                    oi,
+                                    oj,
+                                );
+                            }
                         }
                     }
 
@@ -1165,12 +1248,22 @@ fn encode_window_vector(
                         let wi = w as usize;
                         let local = topo.wire_to_local[wi].expect("active wire mapped");
                         if let Signal::Var(out_w) = next_wires[wi] {
-                            encode_passthrough_guarded_signal(
-                                cnf,
-                                unused[l][local],
-                                wires_buf[wi],
-                                out_w,
-                            );
+                            if use_monotone {
+                                encode_passthrough_guarded_signal_monotone(
+                                    cnf,
+                                    unused[l][local],
+                                    wires_buf[wi],
+                                    out_w,
+                                    pol,
+                                );
+                            } else {
+                                encode_passthrough_guarded_signal(
+                                    cnf,
+                                    unused[l][local],
+                                    wires_buf[wi],
+                                    out_w,
+                                );
+                            }
                         }
                     }
 
@@ -1180,14 +1273,26 @@ fn encode_window_vector(
                         let cj = c.j as usize;
                         if let (Signal::Var(oi), Signal::Var(oj)) = (next_wires[ci], next_wires[cj])
                         {
-                            encode_comparator_guarded_signal(
-                                cnf,
-                                gl,
-                                wires_buf[ci],
-                                wires_buf[cj],
-                                oi,
-                                oj,
-                            );
+                            if use_monotone {
+                                encode_comparator_guarded_signal_monotone(
+                                    cnf,
+                                    gl,
+                                    wires_buf[ci],
+                                    wires_buf[cj],
+                                    oi,
+                                    oj,
+                                    pol,
+                                );
+                            } else {
+                                encode_comparator_guarded_signal(
+                                    cnf,
+                                    gl,
+                                    wires_buf[ci],
+                                    wires_buf[cj],
+                                    oi,
+                                    oj,
+                                );
+                            }
                         }
                     }
 
@@ -1198,7 +1303,11 @@ fn encode_window_vector(
     }
 
     // Crucial optimization: chain fixed suffix S unconditionally with constant folding!
-    encode_fixed_suffix_and_assert_sorted(cnf, &mut wires_buf[..n], suffix, weight);
+    if use_monotone {
+        encode_fixed_suffix_and_assert_sorted_monotone(cnf, &mut wires_buf[..n], suffix, weight, pol);
+    } else {
+        encode_fixed_suffix_and_assert_sorted(cnf, &mut wires_buf[..n], suffix, weight);
+    }
 }
 
 /// Runs Exact Window SAT-LNS on a single window geometry of `net`.
@@ -1383,9 +1492,10 @@ pub fn optimize_window_with_selector(
         Some(&fixed_mid_and_suffix),
         cfg.seed,
     );
+    let use_monotone = cfg.use_monotone_encoding;
     for v in initial_seeds {
         if tested_set.insert(v) {
-            encode_window_vector(&mut cnf, &topo, &win.suffix, v);
+            encode_window_vector(&mut cnf, &topo, &win.suffix, v, use_monotone);
             if fixed_suffix_is_self_dual {
                 // Logically covered by self-dual M' o S; mark covered without redundant clauses.
                 tested_set.insert(dual_vector(win.n, v));
@@ -1394,7 +1504,7 @@ pub fn optimize_window_with_selector(
         if let Some(ref bs) = op_bitset_dual {
             let dv = dual_vector(win.n, v);
             if bs.contains(dv) && !is_sorted_bits(dv as u64, win.n) && tested_set.insert(dv) {
-                encode_window_vector(&mut cnf, &topo, &win.suffix, dv);
+                encode_window_vector(&mut cnf, &topo, &win.suffix, dv, use_monotone);
             }
         }
     }
@@ -1437,6 +1547,14 @@ pub fn optimize_window_with_selector(
             })
         });
 
+        let primary_assumps: [Lit; 1];
+        let assumps_slice: &[Lit] = if let Some(ap) = topo.card_assump_primary {
+            primary_assumps = [ap];
+            &primary_assumps
+        } else {
+            &[]
+        };
+
         let (status, model) = if !escalate_only {
             let budget = SolveBudget {
                 timeout_ms: Some(cfg.round_timeout_ms.min(rem_ms)),
@@ -1444,7 +1562,7 @@ pub fn optimize_window_with_selector(
                 ..SolveBudget::default()
             };
             let (st, m, stats, ms) = cnf
-                .solve_incremental(&[], budget)
+                .solve_incremental(assumps_slice, budget)
                 .expect("live incremental solver attached");
             telemetry.record_solver_stats(&stats, ms, st);
 
@@ -1581,7 +1699,10 @@ pub fn optimize_window_with_selector(
                     if let Some(x0) = ver.first_counterexample {
                         let px = propagate_fixed_u32(&win.prefix, x0);
                         if tested_set.insert(px) {
-                            encode_window_vector(&mut cnf, &topo, &win.suffix, px);
+                            encode_window_vector(&mut cnf, &topo, &win.suffix, px, use_monotone);
+                            if fixed_suffix_is_self_dual {
+                                tested_set.insert(dual_vector(win.n, px));
+                            }
                         } else {
                             // Unreachable for a sound encoding; prevent infinite loop.
                             cnf.add_clause(&topo.blocking_clause(&m));
@@ -1590,7 +1711,7 @@ pub fn optimize_window_with_selector(
                 } else {
                     for px in batch {
                         if tested_set.insert(px) {
-                            encode_window_vector(&mut cnf, &topo, &win.suffix, px);
+                            encode_window_vector(&mut cnf, &topo, &win.suffix, px, use_monotone);
                             if fixed_suffix_is_self_dual {
                                 tested_set.insert(dual_vector(win.n, px));
                             }
@@ -1601,12 +1722,176 @@ pub fn optimize_window_with_selector(
                                 && !is_sorted_bits(dpx as u64, win.n)
                                 && tested_set.insert(dpx)
                             {
-                                encode_window_vector(&mut cnf, &topo, &win.suffix, dpx);
+                                encode_window_vector(&mut cnf, &topo, &win.suffix, dpx, use_monotone);
                             }
                         }
                     }
                 }
                 telemetry.timers.t_cnf_build_ms += t_cnf.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+    }
+
+    // Phase B: Warm assumption-based `reduce -> neutral` jump inside the SAME incremental solver!
+    // Triggered only when Phase A closed UNSAT quickly AND the cardinality assumption caused UNSAT.
+    if final_status == LnsStatus::Unsat && topo.card_warm_neutral_armed {
+        let gate_ms = cfg.warm_neutral_after_unsat_ms.unwrap_or(0);
+        let elapsed_a = start.elapsed().as_secs_f64() * 1000.0;
+        let assump_caused_unsat = topo
+            .card_assump_primary
+            .is_some_and(|ap| cnf.failed_assumptions().contains(&ap));
+        let rem_total_ms = (cfg.window_timeout_ms as f64 - elapsed_a).max(0.0);
+        if elapsed_a <= gate_ms as f64
+            && assump_caused_unsat
+            && cfg.warm_neutral_budget_ms > 0
+            && rem_total_ms >= 25.0
+        {
+            let t_blk = Instant::now();
+            add_original_window_blocking_clause(&mut cnf, &win, &topo.segments);
+            telemetry.timers.t_cnf_build_ms += t_blk.elapsed().as_secs_f64() * 1000.0;
+
+            let orig_dual_fp = net.dual_canonical_fingerprint();
+            let phase_b_start = Instant::now();
+            let phase_b_cap_ms = (cfg.warm_neutral_budget_ms as f64).min(rem_total_ms);
+            let neutral_assumps: [Lit; 1];
+            let b_slice: &[Lit] = if let Some(an) = topo.card_assump_neutral {
+                neutral_assumps = [an];
+                &neutral_assumps
+            } else {
+                &[]
+            };
+
+            for b_round in 0..12usize {
+                let b_elapsed = phase_b_start.elapsed().as_secs_f64() * 1000.0;
+                if b_elapsed >= phase_b_cap_ms {
+                    break;
+                }
+                let b_rem = (phase_b_cap_ms - b_elapsed).max(1.0) as u64;
+                let budget = SolveBudget {
+                    timeout_ms: Some(b_rem),
+                    max_conflicts: Some(30_000),
+                    ..SolveBudget::default()
+                };
+                let (st, model, stats, ms) = cnf
+                    .solve_incremental(b_slice, budget)
+                    .expect("live incremental solver attached");
+                telemetry.record_solver_stats(&stats, ms, st);
+                match st {
+                    SolveStatus::Unsat | SolveStatus::Interrupted => break,
+                    SolveStatus::Sat => {
+                        let t_ver = Instant::now();
+                        let m = model.expect("SAT must produce model");
+                        let mid = topo.decode(&m);
+                        let mut full =
+                            Vec::with_capacity(win.prefix.len() + mid.len() + win.suffix.len());
+                        full.extend_from_slice(&win.prefix);
+                        full.extend_from_slice(&mid);
+                        full.extend_from_slice(&win.suffix);
+
+                        let ver = verify_exhaustive_swar_comparators(win.n, &full);
+                        if ver.valid {
+                            let (candidate, _pruned) =
+                                Network::new(win.n, full).prune_redundant();
+                            telemetry.timers.t_cegar_verify_ms +=
+                                t_ver.elapsed().as_secs_f64() * 1000.0;
+                            let new_size = candidate.size();
+                            let new_depth = candidate.depth();
+                            let depth_ok = cfg.max_depth_limit.is_none_or(|dl| new_depth <= dl);
+                            if depth_ok {
+                                if new_size < old_size {
+                                    found_net = Some(candidate);
+                                    final_status = LnsStatus::Improved;
+                                    break;
+                                }
+                                if new_size == old_size
+                                    && candidate.dual_canonical_fingerprint() != orig_dual_fp
+                                {
+                                    found_net = Some(candidate);
+                                    final_status = LnsStatus::Neutral;
+                                    break;
+                                }
+                            }
+                            cnf.add_clause(&topo.blocking_clause(&m));
+                            continue;
+                        }
+
+                        // Refine CEGAR counterexamples inside the warm solver.
+                        let sample_cap = (cfg.batch_size * 4).max(64);
+                        let raw_fail = collect_failing_inputs_diverse(win.n, &full, sample_cap);
+                        telemetry.timers.t_cegar_verify_ms +=
+                            t_ver.elapsed().as_secs_f64() * 1000.0;
+
+                        let t_cnf = Instant::now();
+                        let mut mid_plus_suffix = Vec::with_capacity(mid.len() + win.suffix.len());
+                        mid_plus_suffix.extend_from_slice(&mid);
+                        mid_plus_suffix.extend_from_slice(&win.suffix);
+                        let mut mapped_fail = Vec::with_capacity(raw_fail.len());
+                        for x in raw_fail {
+                            let px = propagate_fixed_u32(&win.prefix, x);
+                            if !tested_set.contains(&px) {
+                                mapped_fail.push(px);
+                            }
+                        }
+                        let batch = select_diverse_vectors(
+                            win.n,
+                            &mapped_fail,
+                            &tested_set,
+                            cfg.batch_size,
+                            Some(&mid_plus_suffix),
+                            cfg.seed.wrapping_add(1000 + b_round as u64 * 37),
+                        );
+                        if batch.is_empty() {
+                            if let Some(x0) = ver.first_counterexample {
+                                let px = propagate_fixed_u32(&win.prefix, x0);
+                                if tested_set.insert(px) {
+                                    encode_window_vector(
+                                        &mut cnf,
+                                        &topo,
+                                        &win.suffix,
+                                        px,
+                                        use_monotone,
+                                    );
+                                    if fixed_suffix_is_self_dual {
+                                        tested_set.insert(dual_vector(win.n, px));
+                                    }
+                                } else {
+                                    cnf.add_clause(&topo.blocking_clause(&m));
+                                }
+                            }
+                        } else {
+                            for px in batch {
+                                if tested_set.insert(px) {
+                                    encode_window_vector(
+                                        &mut cnf,
+                                        &topo,
+                                        &win.suffix,
+                                        px,
+                                        use_monotone,
+                                    );
+                                    if fixed_suffix_is_self_dual {
+                                        tested_set.insert(dual_vector(win.n, px));
+                                    }
+                                }
+                                if let Some(ref bs) = op_bitset_dual {
+                                    let dpx = dual_vector(win.n, px);
+                                    if bs.contains(dpx)
+                                        && !is_sorted_bits(dpx as u64, win.n)
+                                        && tested_set.insert(dpx)
+                                    {
+                                        encode_window_vector(
+                                            &mut cnf,
+                                            &topo,
+                                            &win.suffix,
+                                            dpx,
+                                            use_monotone,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        telemetry.timers.t_cnf_build_ms += t_cnf.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
             }
         }
     }

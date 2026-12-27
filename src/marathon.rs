@@ -1380,6 +1380,8 @@ pub fn run_split_ccd_marathon(
                     seed: item.window.seed,
                     solver_profile_id: tid,
                     adaptive_cutoff: true,
+                    warm_neutral_after_unsat_ms: Some(300),
+                    warm_neutral_budget_ms: 300,
                     ..Default::default()
                 };
                 let res = optimize_window_with_selector(
@@ -1652,19 +1654,23 @@ pub fn run_split_ccd_marathon(
                     }
                 }
                 LnsStatus::Neutral => {
-                    if w.target_idx < states.len() {
-                        states[w.target_idx].neutral += 1;
-                    }
-                    total_neutral += 1;
                     if let Some(cand) = w.candidate {
-                        let vr = verify_exhaustive_swar(&cand);
-                        if vr.valid && w.epoch == shared.epoch.load(Ordering::Acquire) {
+                        // Mandatory SWAR + scalar 2^N verification before accepting neutral jump!
+                        let rep = verify_record_double(&cand);
+                        if rep.valid && w.epoch == shared.epoch.load(Ordering::Acquire) {
+                            if w.target_idx < states.len() {
+                                states[w.target_idx].neutral += 1;
+                                // Phase A also proved <= k-1 UNSAT before Phase B jumped neutrally.
+                                states[w.target_idx].unsat += 1;
+                            }
+                            total_neutral += 1;
+                            total_unsat += 1;
                             shared.feed_neutral_seed(&cand);
                             telemetry.record_event(EventRow {
                                 time: now_utc_rfc3339(),
                                 event: "NEUTRAL_JUMP".to_string(),
                                 detail: format!(
-                                    "{} neutral jump N{}L{}D{} (sd={}) fed to CCD1+CCD0",
+                                    "{} neutral jump N{}L{}D{} (sd={}) double-verified & fed to CCD1+CCD0",
                                     states[w.target_idx].target.id,
                                     cand.n,
                                     cand.size(),
@@ -1882,10 +1888,16 @@ pub fn run_split_ccd_marathon(
                 }
             }
             LnsStatus::Neutral => {
-                if w.target_idx < states.len() {
-                    states[w.target_idx].neutral += 1;
+                if let Some(cand) = w.candidate {
+                    if verify_record_double(&cand).valid {
+                        if w.target_idx < states.len() {
+                            states[w.target_idx].neutral += 1;
+                            states[w.target_idx].unsat += 1;
+                        }
+                        total_neutral += 1;
+                        total_unsat += 1;
+                    }
                 }
-                total_neutral += 1;
             }
             LnsStatus::Skipped => {}
         }

@@ -727,6 +727,235 @@ pub fn encode_at_most_k_sinz(cnf: &mut CnfBuilder, lits: &[Lit], k: usize) -> Ve
     prev
 }
 
+/// Encodes an incremental truncated Totalizer for `sum(lits) >= k` (dual cardinality counter).
+///
+/// Returns root output literals `out[0..min(lits.len(), max_k)]` where `out[r] => (sum(lits) >= r + 1)`.
+/// Assuming `out[s - 1]` enforces `sum(lits) >= s` with arc-consistency via unit propagation,
+/// and relaxing to `out[s' - 1]` (`s' < s`) in a subsequent incremental solve reuses all learned clauses.
+pub fn encode_at_least_k_totalizer(cnf: &mut CnfBuilder, lits: &[Lit], max_k: usize) -> Vec<Lit> {
+    let n = lits.len();
+    if max_k == 0 || n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![lits[0]];
+    }
+    let mid = n / 2;
+    let left = encode_at_least_k_totalizer(cnf, &lits[..mid], max_k);
+    let right = encode_at_least_k_totalizer(cnf, &lits[mid..], max_k);
+    let cap = (left.len() + right.len()).min(max_k);
+    let out = cnf.new_vars(cap);
+    for a in 0..=left.len().min(cap) {
+        let b_max = right.len().min(cap.saturating_sub(a));
+        for b in 0..=b_max {
+            let k = a + b;
+            if k >= cap {
+                continue;
+            }
+            match (a < left.len(), b < right.len()) {
+                (true, true) => cnf.add_ternary(left[a], right[b], !out[k]),
+                (true, false) => cnf.add_binary(left[a], !out[k]),
+                (false, true) => cnf.add_binary(right[b], !out[k]),
+                (false, false) => cnf.add_unit(!out[k]),
+            }
+        }
+    }
+    out
+}
+
+/// Polarity for exact one-sided monotone sorting-network encoding (`3` clauses/comparator vs `6`).
+///
+/// Because comparator networks are monotone and preserve Hamming weight `w`:
+/// - `Upper` (`w >= n/2`): enforces `z >= y_true` pointwise and asserts `z_final[0..n-w] == 0`.
+/// - `Lower` (`w < n/2`): enforces `z <= y_true` pointwise and asserts `z_final[n-w..n] == 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonotonePolarity {
+    Upper,
+    Lower,
+}
+
+/// Encodes one-sided monotone conditional comparator semantics (`3` clauses instead of `6`).
+#[inline]
+pub fn encode_comparator_guarded_monotone(
+    cnf: &mut CnfBuilder,
+    g: Lit,
+    in_i: Lit,
+    in_j: Lit,
+    out_i: Lit,
+    out_j: Lit,
+    pol: MonotonePolarity,
+) {
+    let ng = !g;
+    match pol {
+        MonotonePolarity::Upper => {
+            // out_i >= min(in_i, in_j) = in_i & in_j
+            cnf.add_clause(&[ng, !in_i, !in_j, out_i]);
+            // out_j >= max(in_i, in_j) = in_i | in_j
+            cnf.add_ternary(ng, !in_i, out_j);
+            cnf.add_ternary(ng, !in_j, out_j);
+        }
+        MonotonePolarity::Lower => {
+            // out_i <= min(in_i, in_j) = in_i & in_j
+            cnf.add_ternary(ng, in_i, !out_i);
+            cnf.add_ternary(ng, in_j, !out_i);
+            // out_j <= max(in_i, in_j) = in_i | in_j
+            cnf.add_clause(&[ng, in_i, in_j, !out_j]);
+        }
+    }
+}
+
+/// Encodes one-sided monotone conditional comparator semantics for `Signal` inputs.
+pub fn encode_comparator_guarded_signal_monotone(
+    cnf: &mut CnfBuilder,
+    g: Lit,
+    in_i: Signal,
+    in_j: Signal,
+    out_i: Lit,
+    out_j: Lit,
+    pol: MonotonePolarity,
+) {
+    match (in_i, in_j) {
+        (Signal::Var(a), Signal::Var(b)) => {
+            encode_comparator_guarded_monotone(cnf, g, a, b, out_i, out_j, pol)
+        }
+        (Signal::Const(false), Signal::Var(b)) | (Signal::Var(b), Signal::Const(false)) => {
+            match pol {
+                MonotonePolarity::Upper => {
+                    // out_i >= false (vacuous), out_j >= b
+                    cnf.add_ternary(!g, !b, out_j);
+                }
+                MonotonePolarity::Lower => {
+                    // out_i <= false, out_j <= b
+                    cnf.add_binary(!g, !out_i);
+                    cnf.add_ternary(!g, b, !out_j);
+                }
+            }
+        }
+        (Signal::Const(true), Signal::Var(b)) | (Signal::Var(b), Signal::Const(true)) => {
+            match pol {
+                MonotonePolarity::Upper => {
+                    // out_i >= b, out_j >= true
+                    cnf.add_ternary(!g, !b, out_i);
+                    cnf.add_binary(!g, out_j);
+                }
+                MonotonePolarity::Lower => {
+                    // out_i <= b, out_j <= true (vacuous)
+                    cnf.add_ternary(!g, b, !out_i);
+                }
+            }
+        }
+        (Signal::Const(a), Signal::Const(b)) => {
+            let lo = a && b;
+            let hi = a || b;
+            match pol {
+                MonotonePolarity::Upper => {
+                    if lo {
+                        cnf.add_binary(!g, out_i);
+                    }
+                    if hi {
+                        cnf.add_binary(!g, out_j);
+                    }
+                }
+                MonotonePolarity::Lower => {
+                    if !lo {
+                        cnf.add_binary(!g, !out_i);
+                    }
+                    if !hi {
+                        cnf.add_binary(!g, !out_j);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encodes one-sided monotone conditional wire passthrough (`1` clause instead of `2`).
+#[inline]
+pub fn encode_passthrough_guarded_signal_monotone(
+    cnf: &mut CnfBuilder,
+    u: Lit,
+    in_i: Signal,
+    out_i: Lit,
+    pol: MonotonePolarity,
+) {
+    match (in_i, pol) {
+        (Signal::Var(a), MonotonePolarity::Upper) => cnf.add_ternary(!u, !a, out_i),
+        (Signal::Var(a), MonotonePolarity::Lower) => cnf.add_ternary(!u, a, !out_i),
+        (Signal::Const(true), MonotonePolarity::Upper) => cnf.add_binary(!u, out_i),
+        (Signal::Const(false), MonotonePolarity::Upper) => {}
+        (Signal::Const(false), MonotonePolarity::Lower) => cnf.add_binary(!u, !out_i),
+        (Signal::Const(true), MonotonePolarity::Lower) => {}
+    }
+}
+
+/// Encodes one-sided monotone unconditional comparator `(in_i, in_j) -> (min, max)` (`3` clauses vs `6`).
+pub fn encode_comparator_fixed_signal_monotone(
+    cnf: &mut CnfBuilder,
+    in_i: Signal,
+    in_j: Signal,
+    pol: MonotonePolarity,
+) -> (Signal, Signal) {
+    match (in_i, in_j) {
+        (Signal::Const(a), Signal::Const(b)) => (Signal::Const(a && b), Signal::Const(a || b)),
+        (Signal::Const(false), Signal::Var(b)) | (Signal::Var(b), Signal::Const(false)) => {
+            (Signal::Const(false), Signal::Var(b))
+        }
+        (Signal::Const(true), Signal::Var(b)) | (Signal::Var(b), Signal::Const(true)) => {
+            (Signal::Var(b), Signal::Const(true))
+        }
+        (Signal::Var(a), Signal::Var(b)) if a == b => (Signal::Var(a), Signal::Var(b)),
+        (Signal::Var(a), Signal::Var(b)) => {
+            let lo = cnf.new_var();
+            let hi = cnf.new_var();
+            match pol {
+                MonotonePolarity::Upper => {
+                    cnf.add_ternary(!a, !b, lo);
+                    cnf.add_binary(!a, hi);
+                    cnf.add_binary(!b, hi);
+                }
+                MonotonePolarity::Lower => {
+                    cnf.add_binary(a, !lo);
+                    cnf.add_binary(b, !lo);
+                    cnf.add_ternary(a, b, !hi);
+                }
+            }
+            (Signal::Var(lo), Signal::Var(hi))
+        }
+    }
+}
+
+/// Propagates wires through a fixed suffix using one-sided monotone gates and asserts
+/// only the minority-bit sorted output zone (`0..n-weight` for `Upper`, `n-weight..n` for `Lower`).
+pub fn encode_fixed_suffix_and_assert_sorted_monotone(
+    cnf: &mut CnfBuilder,
+    wires: &mut [Signal],
+    suffix: &[Comparator],
+    weight: usize,
+    pol: MonotonePolarity,
+) {
+    for &c in suffix {
+        let i = c.i as usize;
+        let j = c.j as usize;
+        let (lo, hi) = encode_comparator_fixed_signal_monotone(cnf, wires[i], wires[j], pol);
+        wires[i] = lo;
+        wires[j] = hi;
+    }
+    let n = wires.len();
+    let zeros = n - weight;
+    match pol {
+        MonotonePolarity::Upper => {
+            for &sig in &wires[..zeros] {
+                encode_signal_eq(cnf, sig, false);
+            }
+        }
+        MonotonePolarity::Lower => {
+            for &sig in &wires[zeros..] {
+                encode_signal_eq(cnf, sig, true);
+            }
+        }
+    }
+}
+
 /// Encodes conditional comparator semantics:
 /// if `g` is true then `out_i = in_i & in_j` and `out_j = in_i | in_j`.
 #[inline]

@@ -10,10 +10,13 @@ use sortnet::baselines::load_known_best_json;
 use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
 use sortnet::lns_sat::{
     LnsBatchConfig, LnsConfig, LnsMode, LnsStatus, LnsWorkItem, WindowEncoding, WindowGeometry,
-    estimate_window_difficulty, optimize_window, run_lns_batch,
+    estimate_window_difficulty, optimize_window, optimize_window_with_options, run_lns_batch,
 };
 use sortnet::network::{Comparator, Network};
-use sortnet::sat_common::{is_valid_non_trivial_window, lrat_check_binary};
+use sortnet::sat_common::{
+    CnfBuilder, encode_at_least_k_totalizer, is_slice_self_dual, is_valid_non_trivial_window,
+    lrat_check_binary,
+};
 use sortnet::topology::SchedMode;
 use sortnet::verifier::{verify_exhaustive_scalar, verify_exhaustive_swar};
 
@@ -520,5 +523,319 @@ fn calibrate_batch_lpt_unsat_parity() {
             "batch vs sequential status mismatch on window {i}"
         );
         assert_eq!(br.results[i].status, LnsStatus::Unsat);
+    }
+}
+
+#[test]
+fn calibrate_dual_totalizer_truth_table_exact() {
+    use nodus::{SolveBudget, SolveStatus, SolverConfig};
+
+    for n in 1usize..=8 {
+        for max_k in 0usize..=n {
+            let mut cfg = SolverConfig::default();
+            cfg.enable_xor = false;
+            cfg.enable_sym_break = false;
+            let mut cnf = CnfBuilder::with_incremental_solver_opt(cfg, false);
+            let lits = cnf.new_vars(n);
+            let out = encode_at_least_k_totalizer(&mut cnf, &lits, max_k);
+            assert_eq!(out.len(), max_k.min(n));
+            cnf.sync_live_vars();
+            for &l in &lits {
+                cnf.freeze_var_unchecked(l);
+            }
+            for &o in &out {
+                cnf.freeze_var_unchecked(o);
+            }
+
+            // Exhaustively verify every 2^n assignment against every threshold r in 1..=out.len().
+            for mask in 0usize..(1usize << n) {
+                let pop = mask.count_ones() as usize;
+                for r in 1..=out.len() {
+                    let mut assumps = Vec::with_capacity(n + 1);
+                    for (i, &l) in lits.iter().enumerate() {
+                        assumps.push(if ((mask >> i) & 1) != 0 { l } else { !l });
+                    }
+                    assumps.push(out[r - 1]);
+                    let (st, _, _, _) = cnf
+                        .solve_incremental(&assumps, SolveBudget::default())
+                        .unwrap();
+                    let expected = if pop >= r {
+                        SolveStatus::Sat
+                    } else {
+                        SolveStatus::Unsat
+                    };
+                    assert_eq!(
+                        st, expected,
+                        "Dual-Totalizer mismatch n={n} max_k={max_k} mask={mask:b} pop={pop} r={r}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn calibrate_monotone_vs_twosided_parity_n14_n17_n19() {
+    let baselines_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("baselines/known_best.json");
+    let entries = load_known_best_json(&baselines_path).expect("load baselines/known_best.json");
+
+    let n14 = entries.iter().find(|e| e.id == "N14L51D10").unwrap().network.clone();
+    let n17 = entries.iter().find(|e| e.id == "N17L71D12").unwrap().network.clone();
+    let n19 = entries.iter().find(|e| e.id == "N19L86D11").unwrap().network.clone();
+
+    // Positive-control SAT window (perturbed N=14 52 -> 51) + non-trivial UNSAT windows with suffixes
+    // spanning even symmetric (N=14 sd=T & sd=F), odd asymmetric (N=17 & N=19).
+    let (n14_plus1, start14, len14) = inject_nontrivial_extra_comparator(&n14, 24, 6);
+
+    let cases: Vec<(&str, &Network, WindowGeometry, WindowEncoding, bool, LnsStatus)> = vec![
+        (
+            "N14_52_to_51_slot_asym",
+            &n14_plus1,
+            WindowGeometry::ComparatorSlice { start: start14, len: len14 },
+            WindowEncoding::Slot,
+            false,
+            LnsStatus::Improved,
+        ),
+        (
+            "N14_L5..8_sd_true_with_suffix",
+            &n14,
+            WindowGeometry::LayerSlice { start_layer: 5, num_layers: 3 },
+            WindowEncoding::Layer,
+            true,
+            LnsStatus::Unsat,
+        ),
+        (
+            "N14_L5..8_sd_false_with_suffix",
+            &n14,
+            WindowGeometry::LayerSlice { start_layer: 5, num_layers: 3 },
+            WindowEncoding::Layer,
+            false,
+            LnsStatus::Unsat,
+        ),
+        (
+            "N14_L4..7_sd_true_with_3L_suffix",
+            &n14,
+            WindowGeometry::LayerSlice { start_layer: 4, num_layers: 3 },
+            WindowEncoding::Layer,
+            true,
+            LnsStatus::Unsat,
+        ),
+        (
+            "N17_L8..11_asym_with_suffix",
+            &n17,
+            WindowGeometry::LayerSlice { start_layer: 8, num_layers: 3 },
+            WindowEncoding::Layer,
+            false,
+            LnsStatus::Unsat,
+        ),
+        (
+            "N19_L7..10_asym_with_suffix",
+            &n19,
+            WindowGeometry::LayerSlice { start_layer: 7, num_layers: 3 },
+            WindowEncoding::Layer,
+            false,
+            LnsStatus::Unsat,
+        ),
+        (
+            "N19_L8..11_asym_tail",
+            &n19,
+            WindowGeometry::LayerSlice { start_layer: 8, num_layers: 3 },
+            WindowEncoding::Layer,
+            false,
+            LnsStatus::Unsat,
+        ),
+    ];
+
+    for (label, net, geom, enc, sd, expected) in cases {
+        let base_cfg = LnsConfig {
+            mode: LnsMode::ReduceSize { target_drop: 1 },
+            encoding: enc,
+            initial_seeds: 24,
+            batch_size: 12,
+            max_cegar_rounds: 32,
+            round_timeout_ms: 8_000,
+            portfolio_threads: 1,
+            portfolio_timeout_ms: 8_000,
+            window_timeout_ms: 8_000,
+            use_sym_break: false,
+            seed: 0xC0DE_5A71,
+            ..LnsConfig::default()
+        };
+
+        let mut cfg_mono = base_cfg.clone();
+        cfg_mono.use_monotone_encoding = true;
+        let res_mono = optimize_window_with_options(net, &geom, &cfg_mono, 0, sd);
+
+        let mut cfg_two = base_cfg;
+        cfg_two.use_monotone_encoding = false;
+        let res_two = optimize_window_with_options(net, &geom, &cfg_two, 0, sd);
+
+        assert_eq!(
+            res_mono.status, expected,
+            "{label}: monotone got {:?}, expected {expected:?}",
+            res_mono.status
+        );
+        assert_eq!(
+            res_mono.status, res_two.status,
+            "{label}: monotone ({:?}) vs two-sided ({:?}) parity mismatch!",
+            res_mono.status, res_two.status
+        );
+        if let Some(ref cand) = res_mono.network {
+            assert_fully_valid(cand, &format!("{label} monotone"));
+        }
+        assert!(
+            res_mono.telemetry.clauses <= res_two.telemetry.clauses,
+            "{label}: expected monotone clauses ({}) <= two-sided ({})",
+            res_mono.telemetry.clauses,
+            res_two.telemetry.clauses
+        );
+    }
+}
+
+#[test]
+fn calibrate_warm_reduce_to_neutral_assumption_flip() {
+    let baselines_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("baselines/known_best.json");
+    let entries = load_known_best_json(&baselines_path).expect("load baselines/known_best.json");
+    let n14 = entries.iter().find(|e| e.id == "N14L51D10").unwrap().network.clone();
+    let n18 = entries.iter().find(|e| e.id == "N18L77D12").unwrap().network.clone();
+    let n19 = entries.iter().find(|e| e.id == "N19L86D11").unwrap().network.clone();
+    let n20 = entries.iter().find(|e| e.id == "N20L93D11").unwrap().network.clone();
+
+    // 1. Rigid window parity: on N14L51D10 L6..9 (uniquely rigid), warm reduce->neutral must
+    // execute BOTH Phase A and Phase B (`unsat_calls >= 2`) and match standalone NeutralJump=Unsat.
+    let geom14 = WindowGeometry::LayerSlice {
+        start_layer: 6,
+        num_layers: 3,
+    };
+    let base_cfg = LnsConfig {
+        mode: LnsMode::ReduceSize { target_drop: 1 },
+        encoding: WindowEncoding::Layer,
+        initial_seeds: 24,
+        batch_size: 12,
+        round_timeout_ms: 5_000,
+        portfolio_threads: 1,
+        portfolio_timeout_ms: 5_000,
+        window_timeout_ms: 5_000,
+        use_sym_break: false,
+        ..LnsConfig::default()
+    };
+    let mut cfg_warm14 = base_cfg.clone();
+    cfg_warm14.max_depth_limit = Some(n14.depth());
+    cfg_warm14.warm_neutral_after_unsat_ms = Some(2_000);
+    cfg_warm14.warm_neutral_budget_ms = 1_500;
+    let warm14 = optimize_window_with_options(&n14, &geom14, &cfg_warm14, 0, false);
+    assert_eq!(warm14.status, LnsStatus::Unsat);
+    assert!(
+        warm14.telemetry.unsat_calls >= 2,
+        "expected warm Phase B to execute after fast Phase A UNSAT, got unsat_calls={}",
+        warm14.telemetry.unsat_calls
+    );
+
+    // 2. Positive neutral-jump control: sweep fast tail 3L windows of N18/N19/N20 and verify
+    // warm assumption-flip finds a distinct, double-verified (SWAR + scalar 2^N) NeutralJump
+    // and matches standalone NeutralJump parity!
+    let probe_cases: Vec<(&str, &Network, usize)> = vec![
+        ("N18L77D12", &n18, 9),
+        ("N18L77D12", &n18, 8),
+        ("N19L86D11", &n19, 8),
+        ("N19L86D11", &n19, 7),
+        ("N20L93D11", &n20, 8),
+        ("N20L93D11", &n20, 7),
+    ];
+    let mut found_neutral = false;
+    for (label, net, sl) in probe_cases {
+        let geom = WindowGeometry::LayerSlice {
+            start_layer: sl,
+            num_layers: 3,
+        };
+        let mut cfg_warm = base_cfg.clone();
+        cfg_warm.max_depth_limit = Some(net.depth());
+        cfg_warm.warm_neutral_after_unsat_ms = Some(2_000);
+        cfg_warm.warm_neutral_budget_ms = 1_500;
+        let warm = optimize_window_with_options(net, &geom, &cfg_warm, 0, false);
+
+        let mut cfg_direct = base_cfg.clone();
+        cfg_direct.mode = LnsMode::NeutralJump;
+        cfg_direct.max_depth_limit = Some(net.depth());
+        let direct = optimize_window_with_options(net, &geom, &cfg_direct, 0, false);
+
+        println!(
+            "[warm-neutral] {label} L{sl}..{}: warm={:?} ({:.1}ms) direct_neutral={:?} ({:.1}ms)",
+            sl + 3,
+            warm.status,
+            warm.telemetry.total_solve_ms,
+            direct.status,
+            direct.telemetry.total_solve_ms
+        );
+        assert_eq!(
+            warm.status, direct.status,
+            "{label} L{sl}: warm ({:?}) vs direct NeutralJump ({:?}) parity mismatch!",
+            warm.status, direct.status
+        );
+        if warm.status == LnsStatus::Neutral {
+            let cand = warm.network.expect("Neutral must return candidate");
+            assert_eq!(cand.size(), net.size());
+            assert!(cand.depth() <= net.depth());
+            assert_ne!(
+                cand.dual_canonical_fingerprint(),
+                net.dual_canonical_fingerprint(),
+                "neutral jump must be structurally distinct modulo duality"
+            );
+            assert_fully_valid(&cand, &format!("{label} warm neutral L{sl}"));
+            found_neutral = true;
+            break;
+        }
+    }
+    assert!(
+        found_neutral,
+        "expected warm reduce->neutral assumption flip to find at least one verified neutral jump on N18/N19/N20 tail windows"
+    );
+}
+
+#[test]
+fn calibrate_self_dual_suffix_guard_asymmetric_suffix_sound() {
+    // Construct a valid even-N network (N=6) whose last layer is intentionally ASYMMETRIC
+    // by appending one redundant non-self-dual comparator (0, 1) to the suffix.
+    // Under self_dual=true, `is_slice_self_dual(suffix)` MUST be false and the solver must
+    // preserve exact soundness parity (never dropping dual(v) unsafely).
+    let n6 = sortnet::baselines::builtin_network(6).unwrap();
+    assert!(n6.is_self_dual());
+    let mut asym = n6.clone();
+    asym.comparators.push(Comparator::new(0, 1)); // makes last layer asymmetric, still valid
+    assert_fully_valid(&asym, "N6 asymmetric tail");
+    let layers = asym.layers();
+    let suffix_comps: Vec<Comparator> = layers[layers.len() - 2..]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    assert!(
+        !is_slice_self_dual(asym.n, &suffix_comps),
+        "expected constructed suffix to be asymmetric"
+    );
+
+    let geom = WindowGeometry::LayerSlice {
+        start_layer: 1,
+        num_layers: 3,
+    };
+    let cfg_mono = LnsConfig {
+        mode: LnsMode::ReduceSize { target_drop: 1 },
+        encoding: WindowEncoding::Layer,
+        portfolio_threads: 1,
+        window_timeout_ms: 5_000,
+        round_timeout_ms: 5_000,
+        use_monotone_encoding: true,
+        ..LnsConfig::default()
+    };
+    let mut cfg_two = cfg_mono.clone();
+    cfg_two.use_monotone_encoding = false;
+    let r1 = optimize_window_with_options(&asym, &geom, &cfg_mono, 0, true);
+    let r2 = optimize_window_with_options(&asym, &geom, &cfg_two, 0, true);
+    assert_eq!(r1.status, r2.status);
+    if let Some(ref c) = r1.network {
+        assert_fully_valid(c, "N6 asymmetric suffix sd=true mono");
+    }
+    if let Some(ref c) = r2.network {
+        assert_fully_valid(c, "N6 asymmetric suffix sd=true two-sided");
     }
 }
