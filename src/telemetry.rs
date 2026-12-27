@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::network::json_escape;
 
+mod ml;
+
 /// Exit code expected by Agent Angel (`angeld`) after honoring `.a2/stop` and checkpointing.
 pub const A2_EXIT_STOPPED: i32 = 75;
 
@@ -203,6 +205,7 @@ pub enum DefinitionKind {
     #[default]
     Standard,
     Marathon,
+    AdaptiveMarathon,
 }
 
 impl DefinitionKind {
@@ -210,6 +213,7 @@ impl DefinitionKind {
         match self {
             Self::Standard => 1,
             Self::Marathon => 5,
+            Self::AdaptiveMarathon => 6,
         }
     }
 }
@@ -271,6 +275,7 @@ pub struct MeasurementPayload {
     pub sat_windows: Vec<SatWindowSample>,
     pub evolver: Vec<EvolverSample>,
     pub marathon_progress: Vec<MarathonProgressPoint>,
+    pub ml: Option<crate::adaptive::Snapshot>,
     pub marathon_windows: Vec<MarathonWindowSample>,
     pub marathon_evolver: Vec<MarathonEvolverSample>,
     pub config: Option<Vec<ConfigRow>>,
@@ -451,7 +456,8 @@ impl VisualisPublisher {
                 self.run_budget_secs,
                 Some(cadence_s),
             )?,
-            DefinitionKind::Marathon => build_marathon_definition(
+            DefinitionKind::Marathon | DefinitionKind::AdaptiveMarathon => build_marathon_definition(
+                self.def_kind,
                 &self.experiment_id,
                 title,
                 description,
@@ -586,6 +592,12 @@ impl VisualisPublisher {
         }
     }
 
+    pub fn record_ml(&mut self, snapshot: crate::adaptive::Snapshot) {
+        if self.def_kind == DefinitionKind::AdaptiveMarathon && self.is_enabled() {
+            self.buffer.ml = Some(snapshot);
+        }
+    }
+
     /// Buffers a marathon progress observation point between cadence ticks.
     pub fn record_marathon_progress(&mut self, point: MarathonProgressPoint) {
         if !self.is_enabled() {
@@ -628,6 +640,7 @@ impl VisualisPublisher {
             || !self.buffer.progress.is_empty()
             || !self.buffer.sat_windows.is_empty()
             || !self.buffer.evolver.is_empty()
+            || self.buffer.ml.is_some()
             || !self.buffer.marathon_progress.is_empty()
             || !self.buffer.marathon_windows.is_empty()
             || !self.buffer.marathon_evolver.is_empty()
@@ -1222,6 +1235,7 @@ fn build_definition_v1(
 }
 
 fn build_marathon_definition(
+    kind: DefinitionKind,
     experiment_id: &str,
     title: &str,
     description: &str,
@@ -1232,6 +1246,11 @@ fn build_marathon_definition(
     let session_json = format_session_json(session)?;
     let run_json = format_run_json(budget_s, cadence_s);
 
+    let (datasets, widgets, section) = if kind == DefinitionKind::AdaptiveMarathon {
+        (ml::DATASETS, ml::WIDGETS, ml::SECTION)
+    } else {
+        ("", "", "")
+    };
     Ok(format!(
         r#"{{
   "protocol_version": 1,
@@ -1239,7 +1258,7 @@ fn build_marathon_definition(
   "version": {version},
   "title": {title},
   "description": {desc},
-{session_json}{run_json}  "datasets": [
+{session_json}{run_json}  "datasets": [{datasets}
     {{
       "id": "scoreboard",
       "mode": "snapshot",
@@ -1336,7 +1355,7 @@ fn build_marathon_definition(
       ]
     }}
   ],
-  "widgets": [
+  "widgets": [{widgets}
     {{
       "id": "kpi_best_size",
       "title": "Best verified size (CE)",
@@ -1642,7 +1661,7 @@ fn build_marathon_definition(
         }}
       ]
     }},
-    {{
+{section}    {{
       "title": "Chiplet Diagnostics",
       "panels": [
         {{
@@ -1670,7 +1689,7 @@ fn build_marathon_definition(
   ]
 }}
 "#,
-        version = DefinitionKind::Marathon.version(),
+        version = kind.version(),
         exp_id = json_escape(experiment_id),
         title = json_escape(title),
         desc = json_escape(description),
@@ -1687,6 +1706,9 @@ fn build_measurement_json(
     payload: &MeasurementPayload,
 ) -> String {
     let mut ds_parts = Vec::new();
+    if def_kind == DefinitionKind::AdaptiveMarathon && let Some(s) = &payload.ml {
+        ds_parts.push(ml::datasets(s, observed_at));
+    }
 
     if let Some(ref rows) = payload.scoreboard {
         let mut items = Vec::with_capacity(rows.len());
@@ -1732,7 +1754,7 @@ fn build_measurement_json(
         ds_parts.push(format!("\"progress\":[{}]", items.join(",")));
     }
 
-    if def_kind == DefinitionKind::Marathon && !payload.marathon_progress.is_empty() {
+    if def_kind != DefinitionKind::Standard && !payload.marathon_progress.is_empty() {
         let mut items = Vec::with_capacity(payload.marathon_progress.len());
         let mut coverage = Vec::with_capacity(payload.marathon_progress.len());
         for p in &payload.marathon_progress {
@@ -1783,7 +1805,7 @@ fn build_measurement_json(
         ds_parts.push(format!("\"sat_windows\":[{}]", items.join(",")));
     }
 
-    if def_kind == DefinitionKind::Marathon && !payload.marathon_windows.is_empty() {
+    if def_kind != DefinitionKind::Standard && !payload.marathon_windows.is_empty() {
         let mut items = Vec::with_capacity(payload.marathon_windows.len());
         for w in &payload.marathon_windows {
             items.push(format!(
@@ -1816,7 +1838,7 @@ fn build_measurement_json(
         ds_parts.push(format!("\"evolver\":[{}]", items.join(",")));
     }
 
-    if def_kind == DefinitionKind::Marathon && !payload.marathon_evolver.is_empty() {
+    if def_kind != DefinitionKind::Standard && !payload.marathon_evolver.is_empty() {
         let mut items = Vec::with_capacity(payload.marathon_evolver.len());
         for e in &payload.marathon_evolver {
             items.push(format!(
@@ -1877,6 +1899,28 @@ fn build_measurement_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_abort_widgets_only_appear_in_the_opt_in_definition() {
+        let kind = DefinitionKind::AdaptiveMarathon;
+        let def = build_marathon_definition(kind, "test", "test", "test", None, None, None).unwrap();
+        assert!(def.contains("\"version\": 6"));
+        assert!(def.contains("\"id\":\"ml_scores\""));
+        assert!(def.contains("\"id\": \"cell_coverage\""));
+        let mut payload = MeasurementPayload {
+            ml: Some(crate::adaptive::Snapshot::default()),
+            ..Default::default()
+        };
+        let encode = |kind, p: &MeasurementPayload| {
+            build_measurement_json("test", "sample", "2026-12-01T00:00:00Z", kind, p)
+        };
+        assert!(encode(kind, &payload).contains("\"score\":null"));
+        payload.ml.as_mut().unwrap().last_score = Some(1.25);
+        assert!(encode(kind, &payload).contains("\"score\":1.25"));
+        let plain = encode(DefinitionKind::Marathon, &payload);
+        assert!(plain.contains("\"definition_version\":5"));
+        assert!(!plain.contains("ml_state"));
+    }
 
     #[test]
     fn test_utc_rfc3339_epoch_and_known_date() {

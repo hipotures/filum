@@ -21,7 +21,7 @@ use filum::lns_sat::{
 };
 use filum::marathon::{
     MarathonConfig, MarathonMode, MarathonP5Options, MarathonTarget, SelfDualPolicy,
-    run_split_ccd_marathon_with_p5,
+    run_split_ccd_marathon_controlled,
 };
 use filum::network::Network;
 use filum::topology::{CpuTopology, SchedMode, ScopedAffinity, parse_cpu_list};
@@ -58,6 +58,7 @@ fn usage_text() -> &'static str {
               [--portfolio-ms MS] [--window-ms MS] [--seeds K] [--batch K] [--rng-seed U64]
               [--sched flat16|ccd0-8t|ccd1-8t|dual16|split-ccd] [--stage1-ms MS] [--stage2-ms MS]
               [--secs S] [--out-dir DIR] [--win-timeout-ms MS] [--escape-slack K]
+              [--early-abort off|observe|active] (split-ccd marathon only)
               [--self-dual auto|on|off] [--late-cones] [--late-cones-max K]
               [--telemetry-secs F] [--checkpoint-secs S]
               [--max-queue K] [--rotate-secs S] [--baselines-dir DIR] [--layer-spans 3]
@@ -87,6 +88,7 @@ fn init_marathon_telemetry(
     description: &str,
     cadence_secs: f64,
     budget_secs: f64,
+    early_abort: filum::adaptive::Mode,
 ) -> (A2Runtime, VisualisPublisher) {
     let spool_override = parse_flag_value(args, "--visualis-spool").map(PathBuf::from);
     let session_dir = parse_flag_value(args, "--session-dir").map(PathBuf::from);
@@ -100,7 +102,13 @@ fn init_marathon_telemetry(
         group_title: title.to_string(),
         planned_trials: None,
     });
-    let mut publisher = VisualisPublisher::new_marathon(
+    use filum::telemetry::DefinitionKind;
+    let kind = if early_abort == filum::adaptive::Mode::Off {
+        DefinitionKind::Marathon
+    } else {
+        DefinitionKind::AdaptiveMarathon
+    };
+    let mut publisher = VisualisPublisher::new_with_kind(
         VisualisConfig {
             spool_root: a2.visualis_spool.clone(),
             experiment_id: exp_id,
@@ -110,6 +118,7 @@ fn init_marathon_telemetry(
             cadence_secs,
         },
         Some(&a2),
+        kind,
     )
     .unwrap_or_else(|e| {
         eprintln!("visualis init error: {e}");
@@ -746,6 +755,17 @@ fn cmd_lns(args: &[String]) {
             || has_flag(args, "--target")
             || has_flag(args, "--targets"))
     {
+        use filum::adaptive::Mode;
+        let early_abort = match parse_flag_value(args, "--early-abort").as_deref() {
+            None if !has_flag(args, "--early-abort") => Mode::Off,
+            Some("off") => Mode::Off,
+            Some("observe") => Mode::Observe,
+            Some("active") => Mode::Active,
+            _ => {
+                eprintln!("--early-abort requires off, observe or active");
+                process::exit(2);
+            }
+        };
         let targets = resolve_marathon_targets(args);
         let secs = marathon_secs.unwrap_or(3600).max(1);
         let mode_name = parse_flag_value(args, "--mode").unwrap_or_else(|| "reduce".to_string());
@@ -940,6 +960,7 @@ fn cmd_lns(args: &[String]) {
             "Heterogeneous CCD1 SWAR evolver + 4D MAP-Elites + CCD0 pinned incremental CEGAR SAT-LNS marathon",
             telemetry_secs,
             secs as f64,
+            early_abort,
         );
         check_a2_or_exit(&a2, &mut telemetry, "marathon");
 
@@ -967,10 +988,14 @@ fn cmd_lns(args: &[String]) {
             ccd0_cpus,
             ccd1_cpus,
         };
-        let _ = run_split_ccd_marathon_with_p5(&mcfg, &p5, &a2, &mut telemetry);
+        let _ = run_split_ccd_marathon_controlled(&mcfg, &p5, &a2, &mut telemetry, early_abort);
         return;
     }
 
+    if has_flag(args, "--early-abort") {
+        eprintln!("--early-abort requires a split-ccd marathon");
+        process::exit(2);
+    }
     let net = if let Some(in_path) = parse_flag_value(args, "--in") {
         load_network_file(Path::new(&in_path)).unwrap_or_else(|e| {
             eprintln!("error loading {in_path}: {e}");

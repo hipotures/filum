@@ -1,5 +1,6 @@
 //! Pure-Rust sorting network research engine powered by `nodus`.
 
+pub mod adaptive;
 pub mod baselines;
 pub mod cegar_sat;
 pub mod cegar_select;

@@ -1582,6 +1582,33 @@ pub fn optimize_window_with_selector(
     self_dual: bool,
     selector: &mut CegarSelector,
 ) -> LnsResult {
+    optimize_window_controlled(
+        net, geom, cfg, extra_layers, self_dual, selector,
+        crate::adaptive::Mode::Off, crate::adaptive::THRESHOLD,
+    )
+    .0
+    .expect("disabled controller cannot defer a solve")
+}
+
+/// A missing result is a deferral and must be queued for a full-budget retry.
+/// Only primary, single-thread layer solves can be deferred.
+pub fn optimize_window_controlled(
+    net: &Network,
+    geom: &WindowGeometry,
+    cfg: &LnsConfig,
+    extra_layers: usize,
+    self_dual: bool,
+    selector: &mut CegarSelector,
+    mode: crate::adaptive::Mode,
+    threshold: f64,
+) -> (Option<LnsResult>, crate::adaptive::Decision) {
+    use crate::adaptive::{Decision, Mode, CAP_MS};
+    let mut decision = Decision::default();
+    let eligible = mode != Mode::Off && cfg.portfolio_threads == 1
+        && matches!(geom, WindowGeometry::LayerSlice { .. })
+        && !matches!(cfg.mode, LnsMode::NeutralJump)
+        && cfg.window_timeout_ms > CAP_MS;
+    let control = eligible.then_some((mode, threshold, &mut decision));
     let outer_start = Instant::now();
     let (mut base_res, phase_a_unsat, orig_suffix) = optimize_window_single_suffix(
         net,
@@ -1591,26 +1618,30 @@ pub fn optimize_window_with_selector(
         self_dual,
         None,
         selector,
+        control,
     );
+    if decision.deferred {
+        return (None, decision);
+    }
 
     if cfg.knuth_orbit_budget == 0
         || !phase_a_unsat
         || base_res.status == LnsStatus::Improved
         || matches!(cfg.mode, LnsMode::NeutralJump)
     {
-        return base_res;
+        return (Some(base_res), decision);
     }
 
     let Some(suffix) = orig_suffix else {
-        return base_res;
+        return (Some(base_res), decision);
     };
     if suffix.is_empty() {
-        return base_res;
+        return (Some(base_res), decision);
     }
 
     let orbit = enumerate_suffix_orbit(net.n, &suffix, cfg.knuth_orbit_budget);
     if orbit.is_empty() {
-        return base_res;
+        return (Some(base_res), decision);
     }
 
     let total_variants = orbit.len();
@@ -1643,6 +1674,7 @@ pub fn optimize_window_with_selector(
             self_dual,
             Some(&variant.suffix),
             selector,
+            None,
         );
         base_res.telemetry.total_solve_ms += vres.telemetry.total_solve_ms;
         base_res.telemetry.timers.t_op_extract_ms += vres.telemetry.timers.t_op_extract_ms;
@@ -1654,12 +1686,12 @@ pub fn optimize_window_with_selector(
             hit.knuth_orbit_attempted = attempted;
             hit.knuth_orbit_hit = true;
             hit.telemetry.total_solve_ms = base_res.telemetry.total_solve_ms;
-            return hit;
+            return (Some(hit), decision);
         }
     }
 
     base_res.knuth_orbit_attempted = attempted;
-    base_res
+    (Some(base_res), decision)
 }
 
 /// Runs Exact Window SAT-LNS substituting an explicit Knuth-transformed suffix `suffix_override`
@@ -1682,6 +1714,7 @@ pub fn optimize_window_with_suffix_override(
         self_dual,
         Some(suffix_override),
         selector,
+        None,
     );
     res.knuth_orbit_attempted = 1;
     if res.status == LnsStatus::Improved {
@@ -1698,7 +1731,9 @@ fn optimize_window_single_suffix(
     self_dual: bool,
     suffix_override: Option<&[Comparator]>,
     selector: &mut CegarSelector,
+    mut control: Option<(crate::adaptive::Mode, f64, &mut crate::adaptive::Decision)>,
 ) -> (LnsResult, bool, Option<Vec<Comparator>>) {
+    use crate::adaptive::{self, CAP_MS, Mode};
     let start = Instant::now();
     let mut telemetry = SatTelemetry::default();
     let old_size = net.size();
@@ -1917,9 +1952,25 @@ fn optimize_window_single_suffix(
     let mut found_net: Option<Network> = None;
     let mut escalate_only = false;
 
+    let mut previous_conflicts = 0;
+    let mut round_two = None;
+    let mut limit = cfg.window_timeout_ms;
     for round in 0..cfg.max_cegar_rounds {
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        if elapsed_ms >= cfg.window_timeout_ms as f64 {
+        // Reaching round three proves the round-two model failed verification.
+        if round == 2 && elapsed_ms < limit as f64
+            && let Some((mode, threshold, d)) = control.as_mut()
+        {
+            d.score = round_two;
+            if *mode == Mode::Active && round_two.is_some_and(|s| s >= *threshold) {
+                limit = CAP_MS;
+            }
+        }
+        if elapsed_ms >= limit as f64 {
+            if let Some((_, _, d)) = control.as_mut() {
+                d.deferred = limit < cfg.window_timeout_ms;
+                d.crossed_cap |= d.deferred;
+            }
             final_status = LnsStatus::Timeout;
             break;
         }
@@ -1933,7 +1984,7 @@ fn optimize_window_single_suffix(
                 break;
             }
         }
-        let rem_ms = (cfg.window_timeout_ms as f64 - elapsed_ms).max(1.0) as u64;
+        let rem_ms = (limit as f64 - elapsed_ms).max(1.0) as u64;
         telemetry.cegar_rounds = round + 1;
 
         let round_conflicts = cfg.max_round_conflicts.or_else(|| {
@@ -1962,6 +2013,30 @@ fn optimize_window_single_suffix(
                 .solve_incremental(assumps_slice, budget)
                 .expect("live incremental solver attached");
             telemetry.record_solver_stats(&stats, ms, st);
+            if let Some((_, _, d)) = control.as_mut() {
+                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                if round == 0 {
+                    previous_conflicts = stats.conflicts;
+                } else if round == 1 && st == SolveStatus::Sat
+                    && let WindowGeometry::LayerSlice { start_layer, num_layers } = *geom
+                {
+                    let conflicts = stats.conflicts.saturating_sub(previous_conflicts) as f64;
+                    round_two = Some(adaptive::score([
+                        win.n as f64, start_layer as f64, (num_layers + extra_layers) as f64,
+                        self_dual as u8 as f64, win.window_k as f64, op_size as f64,
+                        failing_ps_count as f64, pair_info.iter().filter(|p| p.1).count() as f64,
+                        tested_set.len() as f64, cnf.num_clauses() as f64, conflicts,
+                        conflicts / ms.max(1e-9), elapsed,
+                    ]));
+                } else if round >= 2 {
+                    // Preserve definitive solver answers even if a deadline overshoots.
+                    d.finish_round(
+                        elapsed,
+                        limit < cfg.window_timeout_ms,
+                        st == SolveStatus::Interrupted,
+                    );
+                }
+            }
 
             if st == SolveStatus::Interrupted && cfg.portfolio_threads > 1 {
                 telemetry.escalated_to_portfolio = true;

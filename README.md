@@ -26,6 +26,9 @@ cargo build --release --bin filum
 ```
 
 See [RESULTS_WAVE2.md](RESULTS_WAVE2.md) for Wave 2 A/B benchmark gates and CCD split measurements.
+The [CEGAR benchmarks](docs/CEGAR_GATES.md) cover layer defaults and archive diversity.
+The [early-abort guide](docs/EARLY_ABORT.md) covers the optional split-CCD controller,
+SAT controls, retry behavior and Visualis metrics.
 
 ## License
 

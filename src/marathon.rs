@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use nodus::PinMode;
 
+use crate::adaptive::{self, Mode, RetryQueue, Snapshot};
 use crate::baselines::load_baselines_dir;
 use crate::cegar_select::CegarSelector;
 use crate::evolver::{
@@ -36,7 +37,7 @@ use crate::evolver::{
 use crate::lns_sat::{
     LateConeConfig, LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry,
     estimate_window_difficulty, generate_late_wire_cones, generate_layer_windows,
-    optimize_window_with_selector,
+    optimize_window_controlled, optimize_window_with_selector,
 };
 use crate::network::{Comparator, MAX_SWAR_N, Network, SWAR_BASIS};
 use crate::telemetry::{
@@ -1875,6 +1876,17 @@ pub fn run_split_ccd_marathon_with_p5(
     a2: &A2Runtime,
     telemetry: &mut VisualisPublisher,
 ) -> MarathonSummary {
+    run_split_ccd_marathon_controlled(cfg, p5, a2, telemetry, Mode::Off)
+}
+
+pub fn run_split_ccd_marathon_controlled(
+    cfg: &MarathonConfig,
+    p5: &MarathonP5Options,
+    a2: &A2Runtime,
+    telemetry: &mut VisualisPublisher,
+    early_abort: Mode,
+) -> MarathonSummary {
+    let ml = Arc::new(Mutex::new(Snapshot {mode: early_abort, ..Default::default()}));
     let p5 = *p5;
     assert!(!cfg.targets.is_empty(), "marathon requires at least one target");
     let topo = CpuTopology::detect();
@@ -2085,6 +2097,7 @@ pub fn run_split_ccd_marathon_with_p5(
     ]);
     telemetry.set_scoreboard(build_scoreboard(&states));
     let t0_utc = now_utc_rfc3339();
+    telemetry.record_ml(*ml.lock().unwrap());
     telemetry.record_marathon_progress(MarathonProgressPoint {
         time: t0_utc.clone(),
         elapsed_s: 0.0,
@@ -2376,7 +2389,9 @@ pub fn run_split_ccd_marathon_with_p5(
         let w_policy = cfg.self_dual;
         let w_timeout_ms = cfg.win_timeout_ms;
         let w_seed_ctr = Arc::clone(&seed_counter);
+        let stats = Arc::clone(&ml);
         ccd0_handles.push(thread::spawn(move || {
+            let mut retries = RetryQueue::default();
             pin_current_thread_to_cpu(cpu);
             let mut selector = CegarSelector::new();
             while !w_shared.stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
@@ -2390,11 +2405,21 @@ pub fn run_split_ccd_marathon_with_p5(
                 if remaining_ms < 250 {
                     break;
                 }
-                let Some(item) = w_shared.next_window(&w_spans, w_policy, &w_seed_ctr, max_window_k, mode, p5) else {
-                    thread::sleep(Duration::from_millis(250));
+                let urgent = remaining_ms <= w_timeout_ms.saturating_mul(2).saturating_add(1000);
+                let (item, retry) = if let Some(item) = retries.take_due(urgent) {
+                    (item, true)
+                } else if let Some(item) = w_shared.next_window(
+                    &w_spans, w_policy, &w_seed_ctr, max_window_k, mode, p5,
+                ) {
+                    (item, false)
+                } else {
+                    if retries.is_empty() {
+                        thread::sleep(Duration::from_millis(250));
+                    }
                     continue;
                 };
                 if item.epoch != w_shared.epoch.load(Ordering::Acquire) {
+                    if retry { stats.lock().unwrap().expired += 1; }
                     continue;
                 }
                 let eff_timeout = w_timeout_ms.min(remaining_ms.max(250));
@@ -2464,14 +2489,33 @@ pub fn run_split_ccd_marathon_with_p5(
                     knuth_orbit_budget: eff_knuth_orbit,
                     ..Default::default()
                 };
-                let res = optimize_window_with_selector(
+                // Never recursively defer a retry. Reserve time for a complete
+                // replay and keep at most one outstanding item per worker.
+                let policy = if retry || !retries.is_empty() || (urgent && early_abort == Mode::Active) {
+                    Mode::Off
+                } else {
+                    early_abort
+                };
+                let (result, decision) = optimize_window_controlled(
                     &item.basin,
                     &item.window.geom,
                     &wcfg,
                     item.window.extra_layers,
                     item.window.self_dual,
                     &mut selector,
+                    policy,
+                    adaptive::THRESHOLD,
                 );
+                if decision.score.is_some() {
+                    stats.lock().unwrap().record(decision, result.as_ref().map(|r| r.status));
+                }
+                let Some(res) = result else {
+                    retries.defer(item);
+                    continue;
+                };
+                if retry {
+                    stats.lock().unwrap().retry(res.status);
+                }
 
                 // A fresh neutral solve uses the current depth, not the compressed depth.
                 let mut neutral_followup = None;
@@ -2539,6 +2583,9 @@ pub fn run_split_ccd_marathon_with_p5(
                     neutral_followup,
                     candidate: res.network,
                 });
+            }
+            if !retries.is_empty() {
+                stats.lock().unwrap().expired += 1;
             }
         }));
     }
@@ -3038,6 +3085,7 @@ pub fn run_split_ccd_marathon_with_p5(
                 0.0
             };
             let st = &states[active_idx];
+            telemetry.record_ml(*ml.lock().unwrap());
             telemetry.record_marathon_progress(MarathonProgressPoint {
                 time: now_utc_rfc3339(),
                 elapsed_s: elapsed,
@@ -3255,6 +3303,7 @@ pub fn run_split_ccd_marathon_with_p5(
     } else {
         MeasurementStatus::Completed
     };
+    telemetry.record_ml(*ml.lock().unwrap());
     telemetry.record_marathon_progress(MarathonProgressPoint {
         time: now_utc_rfc3339(),
         elapsed_s,
@@ -3292,6 +3341,10 @@ pub fn run_split_ccd_marathon_with_p5(
             shared.queue.unique_cells_swept(),
         ),
     });
+    if early_abort != Mode::Off {
+        println!("early-abort Ridge threshold={} cap_ms={} {:?}", adaptive::THRESHOLD,
+            adaptive::CAP_MS, *ml.lock().unwrap());
+    }
     try_flush_telemetry(telemetry, true, Some(term_status));
 
     println!(
