@@ -34,8 +34,9 @@ use crate::evolver::{
     sorter_hunter_walk_with_control,
 };
 use crate::lns_sat::{
-    LnsConfig, LnsMode, LnsStatus, SymmetryMode, WindowEncoding, WindowGeometry,
-    estimate_window_difficulty, generate_layer_windows, optimize_window_with_symmetry,
+    LateConeConfig, LnsConfig, LnsMode, LnsStatus, SymmetryMode, WindowEncoding, WindowGeometry,
+    estimate_window_difficulty, generate_late_wire_cones, generate_layer_windows,
+    optimize_window_with_symmetry,
 };
 use crate::network::{Comparator, MAX_SWAR_N, Network, SWAR_BASIS};
 use crate::telemetry::{
@@ -83,13 +84,18 @@ impl SelfDualPolicy {
     }
 }
 
-/// Optional Wave 2 Phase 5 (`P5a` odd-`N` near-self-dual) options for marathon runs.
+/// Optional Wave 2 Phase 5 (`P5a` odd-`N` near-self-dual, `P5b` late `WireSubset` cones) options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarathonP5Options {
     /// Bounded non-mid non-self-mirror reflection defect budget for [`SelfDualPolicy::Near`].
     pub sym_defect: usize,
     /// Use staggered `lag <= 1` reflection matching for [`SelfDualPolicy::Near`].
     pub sym_lag1: bool,
+    /// Append budgeted late-layer (`start_layer >= 5`, `cross <= 5`, `5..7L`) `WireSubset` cones
+    /// after the fast `3L` pass on each basin (`P5b`).
+    pub late_cones: bool,
+    /// Maximum late cones appended per basin when `late_cones` is enabled.
+    pub late_cones_max: usize,
 }
 
 impl Default for MarathonP5Options {
@@ -97,6 +103,8 @@ impl Default for MarathonP5Options {
         Self {
             sym_defect: 3,
             sym_lag1: false,
+            late_cones: false,
+            late_cones_max: 2,
         }
     }
 }
@@ -1194,14 +1202,22 @@ fn estimate_window_k(layers: &[Vec<crate::network::Comparator>], geom: &WindowGe
         WindowGeometry::WireSubset {
             start_layer,
             end_layer,
-            ..
+            wires,
         } => {
             let start = (*start_layer).min(layers.len());
             let end = (*end_layer).min(layers.len());
             if start >= end {
                 0
             } else {
-                layers[start..end].iter().map(Vec::len).sum()
+                let mut inside = 0usize;
+                for layer in &layers[start..end] {
+                    for &c in layer {
+                        if wires.contains(&c.i) && wires.contains(&c.j) {
+                            inside += 1;
+                        }
+                    }
+                }
+                inside
             }
         }
     }
@@ -1376,7 +1392,38 @@ pub fn build_marathon_windows_full(
         }
     }
 
-    // Highest priority first (LPT / sparse-waist + self-dual fast sweep first).
+    // P5b: Append budgeted late-layer low-crossing WireSubset cones (`L5..end`, `cross <= 5`)
+    // at strictly lower priority than the fast `3L` pass so every basin gets its fast sweep first.
+    if p5.late_cones && p5.late_cones_max > 0 && matches!(mode, MarathonMode::ReduceSize) {
+        let cone_cfg = LateConeConfig {
+            max_cones: p5.late_cones_max,
+            ..LateConeConfig::default()
+        };
+        let cones = generate_late_wire_cones(net, &cone_cfg);
+        let cone_k_limit = if max_window_k == 0 {
+            usize::MAX
+        } else {
+            max_window_k.max(28)
+        };
+        let total_cones = cones.len();
+        for (idx, geom) in cones.into_iter().enumerate() {
+            let k = estimate_window_k(&layers, &geom);
+            if k == 0 || k > cone_k_limit {
+                continue;
+            }
+            out.push(ScheduledWindow {
+                geom,
+                extra_layers: 0,
+                self_dual: false,
+                sym_mode: SymmetryMode::None,
+                seed: base_seed.wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                priority: (total_cones - idx) as u64,
+            });
+            seq += 1;
+        }
+    }
+
+    // Highest priority first (LPT / sparse-waist + self-dual fast sweep first; late cones last).
     out.sort_by(|a, b| b.priority.cmp(&a.priority));
     out
 }
@@ -1409,6 +1456,7 @@ struct WindowCompletion {
     status: LnsStatus,
     self_dual: bool,
     sym_mode: SymmetryMode,
+    is_cone: bool,
     knuth_attempts: usize,
     knuth_hit: bool,
     /// Optional follow-up neutral jump discovered at current depth after a fast `CompressDepth` UNSAT.
@@ -2016,6 +2064,14 @@ pub fn run_split_ccd_marathon_with_p5(
             value: knuth_orbit.to_string(),
         },
         ConfigRow {
+            key: "late_cones".to_string(),
+            value: if p5.late_cones {
+                format!("on(max={},L5+,cross<=5)", p5.late_cones_max)
+            } else {
+                "off".to_string()
+            },
+        },
+        ConfigRow {
             key: "out_dir".to_string(),
             value: cfg.out_dir.display().to_string(),
         },
@@ -2464,6 +2520,7 @@ pub fn run_split_ccd_marathon_with_p5(
                     status: res.status,
                     self_dual: item.window.self_dual,
                     sym_mode: item.window.sym_mode,
+                    is_cone: matches!(item.window.geom, WindowGeometry::WireSubset { .. }),
                     knuth_attempts: res.knuth_orbit_attempted,
                     knuth_hit: res.knuth_orbit_hit,
                     neutral_followup,
@@ -2892,10 +2949,14 @@ pub fn run_split_ccd_marathon_with_p5(
                 clauses: w.clauses as i64,
                 cegar_rounds: w.cegar_rounds as i64,
                 status: format!("{:?}", w.status).to_ascii_uppercase(),
-                self_dual: match w.sym_mode {
-                    SymmetryMode::StrictSelfDual => "self-dual".to_string(),
-                    SymmetryMode::NearSelfDual { .. } => "near-sd".to_string(),
-                    SymmetryMode::None => "asymmetric".to_string(),
+                self_dual: if w.is_cone {
+                    "cone".to_string()
+                } else {
+                    match w.sym_mode {
+                        SymmetryMode::StrictSelfDual => "self-dual".to_string(),
+                        SymmetryMode::NearSelfDual { .. } => "near-sd".to_string(),
+                        SymmetryMode::None => "asymmetric".to_string(),
+                    }
                 },
             });
         }
@@ -3142,10 +3203,14 @@ pub fn run_split_ccd_marathon_with_p5(
             clauses: w.clauses as i64,
             cegar_rounds: w.cegar_rounds as i64,
             status: format!("{:?}", w.status).to_ascii_uppercase(),
-            self_dual: match w.sym_mode {
-                SymmetryMode::StrictSelfDual => "self-dual".to_string(),
-                SymmetryMode::NearSelfDual { .. } => "near-sd".to_string(),
-                SymmetryMode::None => "asymmetric".to_string(),
+            self_dual: if w.is_cone {
+                "cone".to_string()
+            } else {
+                match w.sym_mode {
+                    SymmetryMode::StrictSelfDual => "self-dual".to_string(),
+                    SymmetryMode::NearSelfDual { .. } => "near-sd".to_string(),
+                    SymmetryMode::None => "asymmetric".to_string(),
+                }
             },
         });
     }

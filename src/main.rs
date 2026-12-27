@@ -59,6 +59,7 @@ fn usage_text() -> &'static str {
               [--sched flat16|ccd0-8t|ccd1-8t|dual16|split-ccd] [--stage1-ms MS] [--stage2-ms MS]
               [--secs S] [--out-dir DIR] [--win-timeout-ms MS] [--escape-slack K]
               [--self-dual auto|on|off|near] [--sym-defect B] [--sym-lag1]
+              [--late-cones] [--late-cones-max K]
               [--telemetry-secs F] [--checkpoint-secs S]
               [--max-queue K] [--rotate-secs S] [--baselines-dir DIR] [--layer-spans 3]
               [--max-window-k K] [--knuth-orbit K] [--records-dir DIR]
@@ -799,9 +800,15 @@ fn cmd_lns(args: &[String]) {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(3);
         let sym_lag1 = has_flag(args, "--sym-lag1");
+        let late_cones = has_flag(args, "--late-cones");
+        let late_cones_max = parse_flag_value(args, "--late-cones-max")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2);
         let p5 = MarathonP5Options {
             sym_defect,
             sym_lag1,
+            late_cones,
+            late_cones_max,
         };
         let telemetry_secs = parse_flag_value(args, "--telemetry-secs")
             .and_then(|s| s.parse::<f64>().ok())
@@ -914,6 +921,11 @@ fn cmd_lns(args: &[String]) {
             } else {
                 String::new()
             };
+            let cone_str = if late_cones {
+                format!(" · cones{late_cones_max}")
+            } else {
+                String::new()
+            };
             let target_str = match marathon_mode {
                 MarathonMode::ReduceSize => label.clone(),
                 MarathonMode::CompressDepth { target_delta } => {
@@ -931,7 +943,7 @@ fn cmd_lns(args: &[String]) {
                 }
             };
             format!(
-                "{target_str} · {}+{} · {spans_str}L · {to_str}{k_str}{orb_str}{sym_str} · {dur_str}",
+                "{target_str} · {}+{} · {spans_str}L · {to_str}{k_str}{orb_str}{sym_str}{cone_str} · {dur_str}",
                 c0.len(),
                 c1.len()
             )
