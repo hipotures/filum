@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use nodus::sat_parallel::diversify_config;
 use nodus::{Lit, PinMode, SolveBudget, SolveStatus, SolverConfig};
 
 use crate::cegar_select::CegarSelector;
@@ -31,8 +32,8 @@ use crate::network::{
 use crate::sat_common::{
     CnfBuilder, SatTelemetry, Signal, dual_vector, encode_at_most_k_sinz,
     encode_comparator_fixed_signal, encode_comparator_guarded_signal, encode_exactly_one,
-    encode_fixed_suffix_and_assert_sorted, encode_passthrough_guarded_signal, mirror_comparator,
-    propagate_fixed_u32, select_diverse_vectors,
+    encode_fixed_suffix_and_assert_sorted, encode_passthrough_guarded_signal, is_slice_self_dual,
+    mirror_comparator, propagate_fixed_u32, select_diverse_vectors,
 };
 use crate::topology::{CpuTopology, SchedMode, ScopedAffinity, pin_current_thread_to_cpu};
 use crate::verifier::{collect_failing_inputs_diverse, verify_exhaustive_swar_comparators};
@@ -102,6 +103,14 @@ pub struct LnsConfig {
     pub window_timeout_ms: u64,
     pub use_sym_break: bool,
     pub seed: u64,
+    /// Worker profile index passed to `nodus::sat_parallel::diversify_config` (`0` = default 1T profile).
+    pub solver_profile_id: usize,
+    /// Optional per-round conflict budget passed to `SolveBudget::max_conflicts`.
+    pub max_round_conflicts: Option<u64>,
+    /// Enable two-tier adaptive cutoff to abort thrashing high-round early windows quickly.
+    pub adaptive_cutoff: bool,
+    /// Enable sound layer-1 dead-on-entry propagation (`(!has_l0_max[a] && !has_l0_min[b]) => !g1(a,b)`).
+    pub use_l1_dead_prop: bool,
 }
 
 impl Default for LnsConfig {
@@ -121,6 +130,10 @@ impl Default for LnsConfig {
             window_timeout_ms: 120_000,
             use_sym_break: true,
             seed: 0x5A71_1450_BEEF_CAFE,
+            solver_profile_id: 0,
+            max_round_conflicts: None,
+            adaptive_cutoff: false,
+            use_l1_dead_prop: true,
         }
     }
 }
@@ -611,6 +624,7 @@ fn build_window_topology(
     win: &ExtractedWindow,
     cfg: &LnsConfig,
     pair_info: &[(Comparator, bool)],
+    const_wires: &[Option<bool>],
 ) -> WindowTopology {
     let n = win.n;
     let m = win.active_wires.len();
@@ -618,6 +632,27 @@ fn build_window_topology(
     for (idx, &w) in win.active_wires.iter().enumerate() {
         wire_to_local[w as usize] = Some(idx);
     }
+
+    // Identify boundary constant wires that can NEVER change value across any layer of M':
+    // a prefix [0..k_zero) of wires always 0 on O(P)_unsorted can never receive a 1 from above,
+    // and a suffix [k_one..n) of wires always 1 on O(P)_unsorted can never receive a 0 from below.
+    let mut k_zero = 0usize;
+    while k_zero < const_wires.len() && const_wires[k_zero] == Some(false) {
+        k_zero += 1;
+    }
+    let mut k_one = const_wires.len();
+    while k_one > 0 && const_wires[k_one - 1] == Some(true) {
+        k_one -= 1;
+    }
+    let is_perm_dead_wire = |wi: usize| -> bool {
+        let raw = wi < k_zero || wi >= k_one;
+        if win.self_dual {
+            let mw = n - 1 - wi;
+            raw && (mw < k_zero || mw >= k_one)
+        } else {
+            raw
+        }
+    };
 
     let multiple_mutable = win
         .segments
@@ -774,6 +809,11 @@ fn build_window_topology(
                         if win.self_dual && n % 2 == 1 && (c.i as usize == n / 2 || c.j as usize == n / 2) {
                             continue;
                         }
+                        if is_first_seg
+                            && (is_perm_dead_wire(c.i as usize) || is_perm_dead_wire(c.j as usize))
+                        {
+                            continue;
+                        }
                         let is_dead_entry = if win.self_dual {
                             !fires_entry && !pair_fires_map[mc.i as usize][mc.j as usize]
                         } else {
@@ -875,6 +915,70 @@ fn build_window_topology(
                     }
                 }
 
+                // Sound Layer-1 dead-on-entry propagation:
+                // If (a, b) is dead on entry (v_a <= v_b for all unsorted v in O(P)),
+                // then after layer 0 it remains dead in layer 1 whenever NO layer-0 gate
+                // has `a` as its max endpoint (c, a) AND NO layer-0 gate has `b` as its
+                // min endpoint (b, d).
+                // Clause: (has_l0_max[a] | has_l0_min[b] | !g[1][a][b]).
+                // Under self-dual mode, when both c and mirror(c) are dead on entry, the
+                // condition is self-dual invariant (max on a <-> min on n-1-a).
+                if is_first_seg && *num_layers >= 2 && cfg.use_l1_dead_prop {
+                    let mut has_l0_max: Vec<Option<Lit>> = vec![None; m];
+                    let mut has_l0_min: Vec<Option<Lit>> = vec![None; m];
+                    let mut max_in: Vec<Vec<Lit>> = vec![Vec::new(); m];
+                    let mut min_out: Vec<Vec<Lit>> = vec![Vec::new(); m];
+                    for &(c, lit) in &layer_lits[0] {
+                        if let Some(lj) = wire_to_local[c.j as usize] {
+                            max_in[lj].push(lit);
+                        }
+                        if let Some(li) = wire_to_local[c.i as usize] {
+                            min_out[li].push(lit);
+                        }
+                    }
+                    for local in 0..m {
+                        if !max_in[local].is_empty() {
+                            let v = cnf.new_var();
+                            let mut cl = Vec::with_capacity(max_in[local].len() + 1);
+                            cl.push(!v);
+                            cl.extend_from_slice(&max_in[local]);
+                            cnf.add_clause(&cl);
+                            has_l0_max[local] = Some(v);
+                        }
+                        if !min_out[local].is_empty() {
+                            let v = cnf.new_var();
+                            let mut cl = Vec::with_capacity(min_out[local].len() + 1);
+                            cl.push(!v);
+                            cl.extend_from_slice(&min_out[local]);
+                            cnf.add_clause(&cl);
+                            has_l0_min[local] = Some(v);
+                        }
+                    }
+                    for &(c, l1) in &layer_lits[1] {
+                        let mc = mirror_comparator(n, c);
+                        let is_dead_entry = if win.self_dual {
+                            !pair_fires_map[c.i as usize][c.j as usize]
+                                && !pair_fires_map[mc.i as usize][mc.j as usize]
+                        } else {
+                            !pair_fires_map[c.i as usize][c.j as usize]
+                        };
+                        if !is_dead_entry {
+                            continue;
+                        }
+                        if let (Some(li), Some(lj)) = (
+                            wire_to_local[c.i as usize],
+                            wire_to_local[c.j as usize],
+                        ) {
+                            match (has_l0_max[li], has_l0_min[lj]) {
+                                (None, None) => cnf.add_unit(!l1),
+                                (Some(a), None) => cnf.add_binary(a, !l1),
+                                (None, Some(b)) => cnf.add_binary(b, !l1),
+                                (Some(a), Some(b)) => cnf.add_ternary(a, b, !l1),
+                            }
+                        }
+                    }
+                }
+
                 segments.push(EncodedSegment::Layers { layer_lits, unused });
             }
         }
@@ -946,13 +1050,15 @@ fn add_original_window_blocking_clause(
                 }
             }
             EncodedSegment::Layers { layer_lits, .. } => {
-                // Block the exact original multiset appearing in the same layers.
+                // Block the exact original multiset appearing in the first orig_layers.len() layers.
+                // (Handles both extra_layers == 0 and extra_layers > 0 under ASAP-push.)
                 let orig_layers = compute_layers(win.n, &win.orig_mid_flat);
-                if orig_layers.len() != layer_lits.len() {
+                if orig_layers.len() > layer_lits.len() {
                     return;
                 }
-                for (l, choices) in layer_lits.iter().enumerate() {
-                    for &orig_c in &orig_layers[l] {
+                for (l, orig_l) in orig_layers.iter().enumerate() {
+                    let choices = &layer_lits[l];
+                    for &orig_c in orig_l {
                         if let Some(&(_, lit)) = choices.iter().find(|&&(c, _)| c == orig_c) {
                             must_not_all.push(!lit);
                         } else {
@@ -1113,14 +1219,28 @@ pub fn optimize_window_with_extra_layers(
 }
 
 /// Runs Exact Window SAT-LNS with optional `extra_layers` and `self_dual` symmetry
-/// (aliases `g(l, i, j)` with `g(l, n-1-j, n-1-i)`, uses compact orbit Sinz counter,
-/// and injects dual counterexamples `(v, dual(v))` whenever `dual(v) in O(P)`).
+/// (aliases `g(l, i, j)` with `g(l, n-1-j, n-1-i)`, uses compact orbit cardinality counter,
+/// and skips redundant `dual(v)` vectors whenever the fixed suffix is itself self-dual).
 pub fn optimize_window_with_options(
     net: &Network,
     geom: &WindowGeometry,
     cfg: &LnsConfig,
     extra_layers: usize,
     self_dual: bool,
+) -> LnsResult {
+    let mut selector = CegarSelector::new();
+    optimize_window_with_selector(net, geom, cfg, extra_layers, self_dual, &mut selector)
+}
+
+/// Same as [`optimize_window_with_options`], reusing a caller-owned [`CegarSelector`] across
+/// windows to avoid repeated `OutputBitset` and scratch-vector allocations on hot worker threads.
+pub fn optimize_window_with_selector(
+    net: &Network,
+    geom: &WindowGeometry,
+    cfg: &LnsConfig,
+    extra_layers: usize,
+    self_dual: bool,
+    selector: &mut CegarSelector,
 ) -> LnsResult {
     let start = Instant::now();
     let mut telemetry = SatTelemetry::default();
@@ -1174,13 +1294,17 @@ pub fn optimize_window_with_options(
     fixed_mid_and_suffix.extend_from_slice(&win.suffix);
 
     // Compute exact O(P), SWAR suffix-equivalence failing_ps, and SWAR dead-on-entry pairs.
-    let mut selector = CegarSelector::new();
     let (op_bitset_ref, op_unsorted, failing_ps) =
         selector.extract_op_and_failing_ps(win.n, &win.prefix, &fixed_mid_and_suffix);
     let op_size = op_bitset_ref.len();
     let entry = CegarSelector::analyze_entry_set_swar(op_bitset_ref, &win.active_wires);
     let pair_info = entry.pair_fires;
-    let op_bitset_dual = win.self_dual.then(|| op_bitset_ref.clone());
+    let const_wires = entry.const_wires;
+    // Soundness guard: skip redundant dual(v) injection ONLY when M' is self-dual AND
+    // the entire fixed tail (fixed crossing gates + suffix S) is itself layer-by-layer self-dual.
+    let fixed_suffix_is_self_dual =
+        win.self_dual && is_slice_self_dual(win.n, &fixed_mid_and_suffix);
+    let op_bitset_dual = (win.self_dual && !fixed_suffix_is_self_dual).then(|| op_bitset_ref.clone());
     // When `fixed_mid_and_suffix` is empty (tail window), every unsorted vector in O(P) fails.
     let failing_ps_count = if fixed_mid_and_suffix.is_empty() {
         op_unsorted.len()
@@ -1230,11 +1354,17 @@ pub fn optimize_window_with_options(
     let mut solver_cfg = SolverConfig::default();
     solver_cfg.seed = cfg.seed;
     solver_cfg.enable_sym_break = false;
+    solver_cfg.enable_xor = false;
+    if cfg.solver_profile_id > 0 {
+        solver_cfg = diversify_config(solver_cfg, cfg.solver_profile_id);
+        solver_cfg.enable_sym_break = false;
+        solver_cfg.enable_xor = false;
+    }
     // Skip storing CSR clause mirror during pure 1T incremental solves (no portfolio escalation).
     let store_clauses = cfg.portfolio_threads > 1;
     let mut cnf = CnfBuilder::with_incremental_solver_opt(solver_cfg, store_clauses);
 
-    let topo = build_window_topology(&mut cnf, &win, cfg, &pair_info);
+    let topo = build_window_topology(&mut cnf, &win, cfg, &pair_info, &const_wires);
     // Freeze topology literals so Gear-2 BVE never eliminates & restores them via recon_stack scans.
     topo.freeze_vars(&mut cnf);
 
@@ -1256,6 +1386,10 @@ pub fn optimize_window_with_options(
     for v in initial_seeds {
         if tested_set.insert(v) {
             encode_window_vector(&mut cnf, &topo, &win.suffix, v);
+            if fixed_suffix_is_self_dual {
+                // Logically covered by self-dual M' o S; mark covered without redundant clauses.
+                tested_set.insert(dual_vector(win.n, v));
+            }
         }
         if let Some(ref bs) = op_bitset_dual {
             let dv = dual_vector(win.n, v);
@@ -1265,6 +1399,12 @@ pub fn optimize_window_with_options(
         }
     }
     telemetry.timers.t_cnf_build_ms += t_cnf0.elapsed().as_secs_f64() * 1000.0;
+
+    let is_early_window = match geom {
+        WindowGeometry::LayerSlice { start_layer, .. }
+        | WindowGeometry::WireSubset { start_layer, .. } => *start_layer <= 2,
+        WindowGeometry::ComparatorSlice { start, .. } => *start < win.n,
+    };
 
     let mut final_status = LnsStatus::Timeout;
     let mut found_net: Option<Network> = None;
@@ -1276,12 +1416,31 @@ pub fn optimize_window_with_options(
             final_status = LnsStatus::Timeout;
             break;
         }
+        // Two-tier adaptive stall cutoff: abort hopeless thrashing early/large windows fast
+        // while preserving full budget for promising low-round mid/late windows.
+        if cfg.adaptive_cutoff && round >= 1 {
+            if (round >= 8 && cnf.num_clauses() >= 400_000 && failing_ps_count > 2_000)
+                || (is_early_window && round >= 4 && elapsed_ms >= 1_500.0)
+            {
+                final_status = LnsStatus::Timeout;
+                break;
+            }
+        }
         let rem_ms = (cfg.window_timeout_ms as f64 - elapsed_ms).max(1.0) as u64;
         telemetry.cegar_rounds = round + 1;
+
+        let round_conflicts = cfg.max_round_conflicts.or_else(|| {
+            cfg.adaptive_cutoff.then_some(if is_early_window {
+                40_000
+            } else {
+                150_000
+            })
+        });
 
         let (status, model) = if !escalate_only {
             let budget = SolveBudget {
                 timeout_ms: Some(cfg.round_timeout_ms.min(rem_ms)),
+                max_conflicts: round_conflicts,
                 ..SolveBudget::default()
             };
             let (st, m, stats, ms) = cnf
@@ -1432,6 +1591,9 @@ pub fn optimize_window_with_options(
                     for px in batch {
                         if tested_set.insert(px) {
                             encode_window_vector(&mut cnf, &topo, &win.suffix, px);
+                            if fixed_suffix_is_self_dual {
+                                tested_set.insert(dual_vector(win.n, px));
+                            }
                         }
                         if let Some(ref bs) = op_bitset_dual {
                             let dpx = dual_vector(win.n, px);
@@ -1781,6 +1943,7 @@ pub fn run_lns_batch(
                 if let Some(c) = cpu {
                     pin_current_thread_to_cpu(c);
                 }
+                let mut selector = CegarSelector::new();
                 loop {
                     if stop_ref.load(Ordering::Relaxed)
                         || ext_stop_ref.is_some_and(|f| f.load(Ordering::Relaxed))
@@ -1795,18 +1958,20 @@ pub fn run_lns_batch(
                     let item = &items[idx];
                     let mut wcfg = base_cfg.clone();
                     wcfg.seed = item.seed;
+                    wcfg.solver_profile_id = tid;
                     wcfg.portfolio_threads = 1;
                     wcfg.portfolio_pin = PinMode::Off;
                     wcfg.window_timeout_ms = s1_timeout_ms;
                     wcfg.round_timeout_ms = s1_timeout_ms;
                     wcfg.portfolio_timeout_ms = s1_timeout_ms;
 
-                    let res = optimize_window_with_options(
+                    let res = optimize_window_with_selector(
                         net,
                         &item.geom,
                         &wcfg,
                         item.extra_layers,
                         item.self_dual,
+                        &mut selector,
                     );
                     let is_hit = matches!(res.status, LnsStatus::Improved | LnsStatus::Neutral);
                     *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);

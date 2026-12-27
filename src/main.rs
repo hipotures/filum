@@ -59,7 +59,7 @@ fn usage_text() -> &'static str {
               [--self-dual auto|on|off] [--telemetry-secs F] [--checkpoint-secs S]
               [--max-queue K] [--rotate-secs S] [--baselines-dir DIR] [--layer-spans 3]
               [--max-window-k K] [--ccd0-cpus LIST] [--ccd1-cpus LIST]
-              [--ccd0-workers K] [--ccd1-workers K]
+              [--ccd0-workers K] [--ccd1-workers K] [--title STR]
               [--visualis-spool DIR] [--experiment-id ID] [--session-dir DIR]
               [--no-lpt] [--no-escalate] [--out PATH]
   sortnet cegar --n <N> --depth <D> [--max-size S] [--prefix none|first|green]
@@ -816,11 +816,53 @@ fn cmd_lns(args: &[String]) {
             .collect::<Vec<_>>()
             .join("-");
         let prefix = format!("marathon-{label}");
+        let auto_title = {
+            let topo = CpuTopology::detect();
+            let quota = sortnet::marathon::detect_cgroup_cpu_quota();
+            let (c0, c1, _) = sortnet::marathon::resolve_split_ccd_cpus(
+                &topo,
+                &ccd0_cpus,
+                &ccd1_cpus,
+                ccd0_workers,
+                ccd1_workers,
+                quota,
+            );
+            let spans_str = layer_spans
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let to_str = if win_timeout_ms % 1000 == 0 {
+                format!("{}s", win_timeout_ms / 1000)
+            } else {
+                format!("{win_timeout_ms}ms")
+            };
+            let dur_str = if secs >= 3600 && secs % 3600 == 0 {
+                format!("{}h", secs / 3600)
+            } else if secs >= 3600 {
+                format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+            } else if secs >= 60 && secs % 60 == 0 {
+                format!("{}m", secs / 60)
+            } else {
+                format!("{secs}s")
+            };
+            let k_str = if max_window_k > 0 {
+                format!(" · k<={max_window_k}")
+            } else {
+                String::new()
+            };
+            format!(
+                "{label} · {}+{} · {spans_str}L · {to_str}{k_str} · {dur_str}",
+                c0.len(),
+                c1.len()
+            )
+        };
+        let title = parse_flag_value(args, "--title").unwrap_or(auto_title);
         let (a2, mut telemetry) = init_marathon_telemetry(
             args,
             &prefix,
-            &format!("sortnet split-ccd marathon {label}"),
-            "Heterogeneous CCD1 SWAR evolver + CCD0 8x1T incremental CEGAR SAT-LNS marathon",
+            &title,
+            "Heterogeneous CCD1 SWAR evolver + CCD0 pinned incremental CEGAR SAT-LNS marathon",
             telemetry_secs,
             secs as f64,
         );
@@ -945,10 +987,12 @@ fn cmd_lns(args: &[String]) {
         ..Default::default()
     };
 
+    let lns_title = parse_flag_value(args, "--title")
+        .unwrap_or_else(|| format!("sortnet lns N={} {geom_name}/{mode_name}", net.n));
     let (a2, mut telemetry) = init_telemetry(
         args,
         "lns",
-        &format!("sortnet lns N={} {geom_name}/{mode_name}", net.n),
+        &lns_title,
         "Pure-Rust SAT-LNS window re-synthesis powered by nodus",
     );
     check_a2_or_exit(&a2, &mut telemetry, "lns");

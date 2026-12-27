@@ -595,6 +595,7 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
     let mut solver_cfg = SolverConfig::default();
     solver_cfg.seed = cfg.seed;
     solver_cfg.enable_sym_break = false;
+    solver_cfg.enable_xor = false;
     let store_clauses = cfg.portfolio_threads > 1 || cfg.certify_unsat_dir.is_some();
     let mut cnf = CnfBuilder::with_incremental_solver_opt(solver_cfg, store_clauses);
 

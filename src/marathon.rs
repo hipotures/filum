@@ -26,13 +26,14 @@ use std::time::{Duration, Instant};
 
 use nodus::PinMode;
 
+use crate::cegar_select::CegarSelector;
 use crate::evolver::{
     EvolverConfig, NetworkSink, early_layer_ruin_recreate_with_control,
     sorter_hunter_walk_with_control,
 };
 use crate::lns_sat::{
     LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry, estimate_window_difficulty,
-    generate_layer_windows, optimize_window_with_options,
+    generate_layer_windows, optimize_window_with_selector,
 };
 use crate::network::Network;
 use crate::telemetry::{
@@ -200,19 +201,46 @@ pub fn verify_record_double(net: &Network) -> DoubleVerifyReport {
     }
 }
 
-/// Computes a fast early-layer `O(P)` + canonical dual structural deduplication key.
+/// Computes a dual-invariant canonical fingerprint of the first 2 ASAP layers (`L00..L01`)
+/// without running a `2^N` sweep.
+pub fn early_prefix_signature(net: &Network) -> u64 {
+    let canon = net.canonical_form_with_dual();
+    let layers = canon.layers();
+    let mut h = 0xCBF2_9CE4_8422_2325u64 ^ (canon.n as u64);
+    for layer in layers.iter().take(2) {
+        h ^= (layer.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = h.wrapping_mul(0x0100_0000_01B3);
+        for &c in layer {
+            let code = ((c.i as u64) << 8) | (c.j as u64);
+            h ^= code;
+            h = h.wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+/// Computes a fast, 100% dual-invariant structural deduplication key based on ASAP-canonical
+/// layers (`canonical_form_with_dual`) and its first 2 ASAP layers (`L00..L01`) — with zero
+/// `2^N` SWAR sweep overhead and full dual invariance on asymmetric/odd-`N` networks.
 pub fn basin_signature(net: &Network) -> u64 {
-    let layers = net.layers();
-    let prefix_len: usize = layers.iter().take(2).map(Vec::len).sum();
-    let op_fp = if prefix_len > 0 && prefix_len <= net.size() {
-        net.output_set_fingerprint(prefix_len)
-    } else {
-        0
-    };
-    let canon_fp = net.dual_canonical_fingerprint();
-    let mut h = canon_fp ^ op_fp.rotate_left(19);
-    h ^= (net.size() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= (net.depth() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let canon = net.canonical_form_with_dual();
+    let layers = canon.layers();
+    let mut l01_h = 0xCBF2_9CE4_8422_2325u64 ^ (canon.n as u64);
+    for layer in layers.iter().take(2) {
+        l01_h ^= (layer.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        l01_h = l01_h.wrapping_mul(0x0100_0000_01B3);
+        for &c in layer {
+            let code = ((c.i as u64) << 8) | (c.j as u64);
+            l01_h ^= code;
+            l01_h = l01_h.wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+    let canon_fp = canon.canonical_fingerprint();
+    let mut h = canon_fp ^ l01_h.rotate_left(19);
+    h ^= (canon.size() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (canon.depth() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= h >> 30;
     h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^ (h >> 31)
@@ -229,6 +257,7 @@ pub struct BasinQueue {
 struct BasinQueueInner {
     queue: VecDeque<Network>,
     seen: HashSet<u64>,
+    early_prefixes: HashSet<u64>,
     max_seen: usize,
 }
 
@@ -239,6 +268,7 @@ impl BasinQueue {
             inner: Mutex::new(BasinQueueInner {
                 queue: VecDeque::with_capacity(cap.max(1)),
                 seen: HashSet::new(),
+                early_prefixes: HashSet::new(),
                 max_seen: 250_000,
             }),
             unique_fed: AtomicU64::new(0),
@@ -254,10 +284,13 @@ impl BasinQueue {
     /// Resets queued basins and dedup table (used when rotating targets or landing a new record).
     pub fn reset_with_seed(&self, seed: &Network) {
         let sig = basin_signature(seed);
+        let pfx = early_prefix_signature(seed);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.queue.clear();
         g.seen.clear();
+        g.early_prefixes.clear();
         g.seen.insert(sig);
+        g.early_prefixes.insert(pfx);
         g.queue.push_back(seed.clone());
         self.unique_fed.fetch_add(1, Ordering::Relaxed);
     }
@@ -268,6 +301,7 @@ impl BasinQueue {
     /// basins without unbounded memory growth during multi-hour runs.
     pub fn push_distinct(&self, net: Network) -> bool {
         let sig = basin_signature(&net);
+        let pfx = early_prefix_signature(&net);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.seen.len() >= g.max_seen {
             // Keep memory strictly bounded on multi-hour runs while preserving active items.
@@ -279,6 +313,9 @@ impl BasinQueue {
         }
         if !g.seen.insert(sig) {
             return false;
+        }
+        if g.early_prefixes.len() < 100_000 {
+            g.early_prefixes.insert(pfx);
         }
         if g.queue.len() >= self.cap {
             g.queue.pop_front();
@@ -312,6 +349,14 @@ impl BasinQueue {
 
     pub fn basins_consumed(&self) -> u64 {
         self.consumed.load(Ordering::Relaxed)
+    }
+
+    pub fn distinct_early_prefixes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .early_prefixes
+            .len()
     }
 }
 
@@ -493,14 +538,12 @@ pub fn build_marathon_windows(
     let layers = net.layers();
     let mut out = Vec::new();
     let mut seq = 0u64;
+    let k_limit = if max_window_k == 0 {
+        usize::MAX
+    } else {
+        max_window_k
+    };
     for &sd in &sd_modes {
-        let k_limit = if max_window_k == 0 {
-            usize::MAX
-        } else if sd {
-            max_window_k.saturating_add(8)
-        } else {
-            max_window_k
-        };
         for &span in layer_spans {
             if span == 0 || span > net.depth() {
                 continue;
@@ -595,6 +638,9 @@ struct SharedTargetControl {
     escape_seeds: Mutex<VecDeque<Network>>,
     queue: Arc<BasinQueue>,
     work_queue: Mutex<VecDeque<WindowWorkItem>>,
+    /// Single-flight refill guard: prevents concurrent CCD0 workers from popping and
+    /// discarding distinct basins when `work_queue` runs dry.
+    refill_lock: Mutex<()>,
     stop_flag: Arc<AtomicBool>,
     pause_flag: AtomicBool,
     best_size: AtomicU64,
@@ -690,7 +736,7 @@ impl SharedTargetControl {
         seed_counter: &AtomicU64,
         max_window_k: usize,
     ) -> Option<WindowWorkItem> {
-        // Fast path: pop next window from active queue.
+        // Fast path: pop next window from active queue without contending on refill_lock.
         {
             let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(item) = wq.pop_front() {
@@ -698,7 +744,16 @@ impl SharedTargetControl {
             }
         }
 
-        // Refill from freshest distinct basin pushed by CCD1 (or fall back to current elite seed).
+        // Single-flight refill path: only one worker pops from BasinQueue and populates
+        // work_queue, ensuring zero silently dropped basins and exact `basins_consumed`.
+        let _refill_guard = self.refill_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(item) = wq.pop_front() {
+                return Some(item);
+            }
+        }
+
         let ep = self.epoch.load(Ordering::Acquire);
         let target_idx = self.active_target_idx.load(Ordering::Acquire) as usize;
         let basin_net = self
@@ -712,8 +767,8 @@ impl SharedTargetControl {
         }
         let arc_net = Arc::new(basin_net);
         let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
-        // If another worker already refilled while we computed windows, just pop one and return.
-        if !wq.is_empty() {
+        if self.epoch.load(Ordering::Acquire) != ep {
+            // Epoch changed while computing windows; return fresh item if switch/update already refilled.
             return wq.pop_front();
         }
         for w in wins {
@@ -762,7 +817,7 @@ fn try_flush_telemetry(pub_v: &mut VisualisPublisher, force: bool, status: Optio
 
 /// Reads Linux cgroup v2 `cpu.max` integer core ceiling (rounded down, minimum 1).
 #[cfg(target_os = "linux")]
-fn detect_cgroup_cpu_quota() -> Option<usize> {
+pub fn detect_cgroup_cpu_quota() -> Option<usize> {
     let cgroup_file = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let rel_path = cgroup_file
         .lines()
@@ -790,7 +845,7 @@ fn detect_cgroup_cpu_quota() -> Option<usize> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn detect_cgroup_cpu_quota() -> Option<usize> {
+pub fn detect_cgroup_cpu_quota() -> Option<usize> {
     None
 }
 
@@ -924,6 +979,7 @@ pub fn run_split_ccd_marathon(
         escape_seeds: Mutex::new(VecDeque::new()),
         queue: Arc::new(BasinQueue::new(cfg.max_queue)),
         work_queue: Mutex::new(VecDeque::new()),
+        refill_lock: Mutex::new(()),
         stop_flag: Arc::new(AtomicBool::new(false)),
         pause_flag: AtomicBool::new(false),
         best_size: AtomicU64::new(initial_best.size() as u64),
@@ -1077,6 +1133,8 @@ pub fn run_split_ccd_marathon(
     let ev_handle = thread::spawn(move || {
         let _aff = ScopedAffinity::new(&ev_cpus);
         let mut burst_idx = 0u64;
+        let mut hunter_burst_idx = 0u64;
+        let mut ruin_burst_idx = 0u64;
         let mut last_epoch = u64::MAX;
         let mut recent_cand: Arc<Mutex<Option<Network>>> = Arc::new(Mutex::new(None));
 
@@ -1101,10 +1159,24 @@ pub fn run_split_ccd_marathon(
             let md_raw = ev_shared.max_depth.load(Ordering::Acquire);
             let max_depth = (md_raw != u64::MAX).then_some(md_raw as usize);
             let elite = ev_shared.elite_seed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+            // Decide burst mode BEFORE popping escape_seeds so ruin pops 1 seed instead of discarding 2.
+            let queue_high = ev_shared.queue.len() * 4 >= ev_shared.queue.cap() * 3;
+            let use_ruin = if queue_high {
+                (burst_idx % 4) != 0
+            } else {
+                (burst_idx & 1) == 1
+            };
+            let eff_slack = if queue_high {
+                ev_escape_slack.saturating_add(1)
+            } else {
+                ev_escape_slack
+            };
+            let pop_limit = if use_ruin { 1 } else { 3 };
             let mut seeds = vec![elite.clone()];
             {
                 let mut esc = ev_shared.escape_seeds.lock().unwrap_or_else(|e| e.into_inner());
-                for _ in 0..3 {
+                for _ in 0..pop_limit {
                     if let Some(s) = esc.pop_front() {
                         if s.n == elite.n {
                             seeds.push(s);
@@ -1141,30 +1213,23 @@ pub fn run_split_ccd_marathon(
                 }
             });
 
-            // When the bounded basin queue is already >=75% full, lean heavier into deep
-            // early_layer_ruin_recreate bursts with +1 slack and rotated escape seeds so CCD1
-            // jumps into genuinely distant basins instead of churning shallow neighbors.
-            let queue_high = ev_shared.queue.len() * 4 >= ev_shared.queue.cap() * 3;
-            let use_ruin = if queue_high {
-                (burst_idx % 4) != 0
-            } else {
-                (burst_idx & 1) == 1
-            };
-            let eff_slack = if queue_high {
-                ev_escape_slack.saturating_add(1)
-            } else {
-                ev_escape_slack
-            };
             let ruin_seed = if seeds.len() > 1 {
-                &seeds[(burst_idx as usize) % seeds.len()]
+                &seeds[1]
             } else {
                 &elite
             };
             let is_even = (elite.n & 1) == 0;
+            // Decouple self-dual alternation from `burst_idx % 4` so queue_high backpressure
+            // never starves asymmetric hunter or asymmetric ruin to 0%.
+            let mode_parity = if use_ruin {
+                ruin_burst_idx
+            } else {
+                hunter_burst_idx
+            };
             let walk_self_dual = match (is_even, ev_self_dual) {
                 (false, _) | (true, SelfDualPolicy::Off) => false,
                 (true, SelfDualPolicy::On) => elite.is_self_dual(),
-                (true, SelfDualPolicy::Auto) => (burst_idx & 2) == 0 && elite.is_self_dual(),
+                (true, SelfDualPolicy::Auto) => (mode_parity & 1) == 0 && elite.is_self_dual(),
             };
             let burst_seed = ev_base_seed
                 ^ burst_idx.wrapping_mul(0xD1B5_4A32_D192_ED03)
@@ -1188,7 +1253,8 @@ pub fn run_split_ccd_marathon(
             };
 
             let (mode_label, res) = if use_ruin {
-                let early_layers = 2 + ((burst_idx as usize / 2) % 3); // rotate 2, 3, 4
+                let early_layers = 1 + ((ruin_burst_idx as usize) % 4); // rotate 1, 2, 3, 4 (includes L00)
+                ruin_burst_idx += 1;
                 let r = early_layer_ruin_recreate_with_control(
                     ruin_seed,
                     early_layers,
@@ -1209,8 +1275,10 @@ pub fn run_split_ccd_marathon(
                         esc.push_back(net.clone());
                     }
                 }
-                ("ruin", r)
+                let label = if walk_self_dual { "ruin-sd" } else { "ruin" };
+                (label, r)
             } else {
+                hunter_burst_idx += 1;
                 let r = sorter_hunter_walk_with_control(
                     &seeds,
                     &ecfg,
@@ -1275,6 +1343,7 @@ pub fn run_split_ccd_marathon(
         let w_seed_ctr = Arc::clone(&seed_counter);
         ccd0_handles.push(thread::spawn(move || {
             pin_current_thread_to_cpu(cpu);
+            let mut selector = CegarSelector::new();
             while !w_shared.stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
                 if w_shared.pause_flag.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(250));
@@ -1301,22 +1370,25 @@ pub fn run_split_ccd_marathon(
                     mode: LnsMode::ReduceSize { target_drop: 1 },
                     encoding: WindowEncoding::Layer,
                     max_depth_limit: max_depth,
-                    initial_seeds: 48,
-                    batch_size: 24,
+                    initial_seeds: 24,
+                    batch_size: 12,
                     round_timeout_ms: eff_timeout,
                     portfolio_threads: 1,
                     portfolio_pin: PinMode::Off,
                     portfolio_timeout_ms: eff_timeout,
                     window_timeout_ms: eff_timeout,
                     seed: item.window.seed,
+                    solver_profile_id: tid,
+                    adaptive_cutoff: true,
                     ..Default::default()
                 };
-                let res = optimize_window_with_options(
+                let res = optimize_window_with_selector(
                     &item.basin,
                     &item.window.geom,
                     &wcfg,
                     item.window.extra_layers,
                     item.window.self_dual,
+                    &mut selector,
                 );
                 let _ = w_tx.send(WindowCompletion {
                     epoch: item.epoch,
@@ -1896,9 +1968,10 @@ pub fn run_split_ccd_marathon(
     try_flush_telemetry(telemetry, true, Some(term_status));
 
     println!(
-        "marathon(split-ccd) DONE: elapsed={elapsed_s:.2}s windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/m) timeouts={total_timeouts} improved={total_improved} neutral={total_neutral} basins_fed={} basins_swept={} evolver_moves={total_evolver_moves} ({:.3}Mst/s) records={records_found} stopped_by_a2={stopped_by_a2}",
+        "marathon(split-ccd) DONE: elapsed={elapsed_s:.2}s windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/m) timeouts={total_timeouts} improved={total_improved} neutral={total_neutral} basins_fed={} basins_swept={} early_prefixes={} evolver_moves={total_evolver_moves} ({:.3}Mst/s) records={records_found} stopped_by_a2={stopped_by_a2}",
         shared.queue.unique_fed(),
         shared.queue.basins_consumed(),
+        shared.queue.distinct_early_prefixes(),
         if elapsed_s > 0.1 {
             (total_evolver_moves as f64 / 1_000_000.0) / elapsed_s
         } else {
@@ -2058,5 +2131,96 @@ mod tests {
         assert_eq!(esrc, "explicit");
         assert_eq!(e0, (0..8).collect::<Vec<_>>());
         assert_eq!(e1, (8..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_basin_signature_dual_invariant_on_asymmetric_networks() {
+        // Odd-N asymmetric network: dual != self, yet basin_signature & early_prefix_signature
+        // must be strictly dual-invariant and intra-layer commutation invariant.
+        let n5 = builtin_network(5).unwrap();
+        assert_ne!(
+            n5.canonicalize_layers().comparators,
+            n5.dual().canonicalize_layers().comparators,
+            "expected N=5 builtin to be asymmetric"
+        );
+        assert_eq!(basin_signature(&n5), basin_signature(&n5.dual()));
+        assert_eq!(early_prefix_signature(&n5), early_prefix_signature(&n5.dual()));
+
+        // Reversing raw comparator order within layer 0 must not alter basin_signature.
+        let mut perm_l0 = n5.clone();
+        perm_l0.comparators.swap(0, 1);
+        assert_eq!(basin_signature(&n5), basin_signature(&perm_l0));
+
+        // Queue deduplicates asymmetric network with its dual.
+        let q = BasinQueue::new(8);
+        assert!(q.push_distinct(n5.clone()));
+        assert!(!q.push_distinct(n5.dual()));
+        assert_eq!(q.unique_fed(), 1);
+    }
+
+    #[test]
+    fn test_build_marathon_windows_respects_max_window_k_without_sd_override() {
+        let n6 = builtin_network(6).unwrap();
+        assert!(n6.is_self_dual());
+        // All 3L windows of N6L12D5 have k >= 5; max_window_k=4 must filter BOTH sd=T and sd=F!
+        let w = build_marathon_windows(&n6, &[3], SelfDualPolicy::Auto, 42, 4);
+        assert!(
+            w.is_empty(),
+            "max_window_k must apply strictly to self_dual=true without silent +8 override"
+        );
+    }
+
+    #[test]
+    fn test_next_window_single_flight_no_dropped_basins() {
+        let n6 = builtin_network(6).unwrap();
+        let queue = Arc::new(BasinQueue::new(32));
+        // Push 5 distinct valid basins (seed + 4 slightly padded variants).
+        assert!(queue.push_distinct(n6.clone()));
+        for i in 0..4usize {
+            let mut m = n6.clone();
+            m.comparators.push(Comparator::new(0, (1 + i) as u8));
+            assert!(queue.push_distinct(m));
+        }
+        assert_eq!(queue.len(), 5);
+
+        let shared = Arc::new(SharedTargetControl {
+            epoch: AtomicU64::new(1),
+            active_target_idx: AtomicU64::new(0),
+            elite_seed: Mutex::new(n6.clone()),
+            escape_seeds: Mutex::new(VecDeque::new()),
+            queue: Arc::clone(&queue),
+            work_queue: Mutex::new(VecDeque::new()),
+            refill_lock: Mutex::new(()),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            pause_flag: AtomicBool::new(false),
+            best_size: AtomicU64::new(n6.size() as u64),
+            best_depth: AtomicU64::new(n6.depth() as u64),
+            max_depth: AtomicU64::new(n6.depth() as u64),
+        });
+
+        // Hammer next_window concurrently from 8 threads when work_queue starts empty:
+        // exactly 1 basin should be popped from BasinQueue to refill work_queue (not 8!).
+        let seed_ctr = Arc::new(AtomicU64::new(1));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&shared);
+            let sc = Arc::clone(&seed_ctr);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                s.next_window(&[3], SelfDualPolicy::Auto, &sc, 0)
+            }));
+        }
+        let popped: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(popped.iter().all(|w| w.is_some()));
+        // A single N6L12D5 basin generates 6 windows (3 sd=T + 3 sd=F), so 8 calls must
+        // consume at most 2 basins (1st basin = 6 windows, 2nd basin = 2 windows), NEVER 8!
+        let consumed = queue.basins_consumed();
+        assert!(
+            consumed <= 2,
+            "single-flight refill must not discard basins under contention (consumed={consumed})"
+        );
+        assert_eq!(queue.len() as u64 + consumed, 5);
     }
 }

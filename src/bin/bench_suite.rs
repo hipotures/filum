@@ -396,6 +396,7 @@ fn run_single_s1(
         window_timeout_ms,
         use_sym_break,
         seed: 0xB34C_0000u64.wrapping_add((w.idx as u64).wrapping_mul(97)),
+        ..Default::default()
     };
     let t0 = Instant::now();
     let res = optimize_window_with_options(net, &geom, &cfg, w.extra_layers, w.self_dual);
@@ -769,6 +770,7 @@ fn run_s2_mode(
             window_timeout_ms: 12_000,
             use_sym_break,
             seed: 0x5200_0000u64 + idx as u64 * 97,
+            ..Default::default()
         };
         let cs = CpuSampler::start();
         let t0 = Instant::now();

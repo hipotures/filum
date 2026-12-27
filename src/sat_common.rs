@@ -379,6 +379,14 @@ impl CnfBuilder {
         }
     }
 
+    /// Returns the failed assumption literals from the most recent incremental `UNSAT` call.
+    #[inline]
+    pub fn failed_assumptions(&self) -> &[Lit] {
+        self.live_solver
+            .as_ref()
+            .map_or(&[], Solver::failed_assumptions)
+    }
+
     /// Solves using the live incremental 1T `nodus::Solver` with optional assumptions.
     pub fn solve_incremental(
         &mut self,
@@ -470,6 +478,7 @@ pub fn solve_csr_portfolio_timed(
     let mut base_cfg = SolverConfig::default();
     base_cfg.seed = seed;
     base_cfg.enable_sym_break = enable_sym_break;
+    base_cfg.enable_xor = false;
 
     let t0 = Instant::now();
     if threads <= 1 && !enable_sym_break {
@@ -555,6 +564,7 @@ pub fn solve_cnf_portfolio_timed(
     let mut base_cfg = SolverConfig::default();
     base_cfg.seed = seed;
     base_cfg.enable_sym_break = enable_sym_break;
+    base_cfg.enable_xor = false;
 
     let t0 = Instant::now();
     if threads <= 1 && !enable_sym_break {

@@ -789,6 +789,7 @@ fn run_target_campaign(
                         window_timeout_ms: win_timeout_ms.min(6_000),
                         use_sym_break: true,
                         seed: 0xDEAD_0000 + round as u64 * 53 + sl as u64 * 11 + orig_nl as u64,
+                        ..Default::default()
                     };
                     let dres = optimize_window(&active, &dgeom, &dcfg);
                     log_lns_row(csv_path, &entry.id, round, "rdepth", &dgeom, &dres);
@@ -860,6 +861,7 @@ fn run_target_campaign(
                     .wrapping_add(entry.n as u64 * 997)
                     .wrapping_add(round as u64 * 313)
                     .wrapping_add(widx as u64 * 17),
+                ..Default::default()
             };
             let res = if *extra_layers > 0 {
                 optimize_window_with_extra_layers(&active, geom, &lcfg, *extra_layers)
@@ -1634,6 +1636,7 @@ fn cmd_wave3(args: &[String]) {
                     window_timeout_ms: win_timeout_ms,
                     use_sym_break: true,
                     seed: 0x7700_0000u64 + entry.n as u64 * 1009 + widx as u64 * 31,
+                    ..Default::default()
                 };
                 let res = optimize_window_with_options(&best, geom, &lcfg, *extra, sd_mode);
                 let phase = if *extra > 0 { format!("{tag}+1L") } else { tag.to_string() };
@@ -1856,6 +1859,7 @@ fn cmd_wave3(args: &[String]) {
                         window_timeout_ms: win_timeout_ms,
                         use_sym_break: true,
                         seed: 0xAA00_0000u64 + sidx as u64 * 997 + widx as u64 * 37,
+                        ..Default::default()
                     };
                     let res = optimize_window_with_options(cand, geom, &lcfg, 0, sd_cand);
                     let phase = format!("rr_drop{drop}");
