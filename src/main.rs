@@ -20,7 +20,8 @@ use sortnet::lns_sat::{
     generate_wire_subset_windows, run_lns_batch, sweep_windows,
 };
 use sortnet::marathon::{
-    MarathonConfig, MarathonMode, MarathonTarget, SelfDualPolicy, run_split_ccd_marathon,
+    MarathonConfig, MarathonMode, MarathonP5Options, MarathonTarget, SelfDualPolicy,
+    run_split_ccd_marathon_with_p5,
 };
 use sortnet::network::Network;
 use sortnet::topology::{CpuTopology, SchedMode, ScopedAffinity, parse_cpu_list};
@@ -57,7 +58,8 @@ fn usage_text() -> &'static str {
               [--portfolio-ms MS] [--window-ms MS] [--seeds K] [--batch K] [--rng-seed U64]
               [--sched flat16|ccd0-8t|ccd1-8t|dual16|split-ccd] [--stage1-ms MS] [--stage2-ms MS]
               [--secs S] [--out-dir DIR] [--win-timeout-ms MS] [--escape-slack K]
-              [--self-dual auto|on|off] [--telemetry-secs F] [--checkpoint-secs S]
+              [--self-dual auto|on|off|near] [--sym-defect B] [--sym-lag1]
+              [--telemetry-secs F] [--checkpoint-secs S]
               [--max-queue K] [--rotate-secs S] [--baselines-dir DIR] [--layer-spans 3]
               [--max-window-k K] [--knuth-orbit K] [--records-dir DIR]
               [--ccd0-cpus LIST] [--ccd1-cpus LIST]
@@ -788,11 +790,19 @@ fn cmd_lns(args: &[String]) {
         let self_dual = parse_flag_value(args, "--self-dual")
             .map(|s| {
                 SelfDualPolicy::parse(&s).unwrap_or_else(|| {
-                    eprintln!("unknown --self-dual '{s}' (expected auto|on|off)");
+                    eprintln!("unknown --self-dual '{s}' (expected auto|on|off|near)");
                     process::exit(2);
                 })
             })
             .unwrap_or(SelfDualPolicy::Auto);
+        let sym_defect = parse_flag_value(args, "--sym-defect")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(3);
+        let sym_lag1 = has_flag(args, "--sym-lag1");
+        let p5 = MarathonP5Options {
+            sym_defect,
+            sym_lag1,
+        };
         let telemetry_secs = parse_flag_value(args, "--telemetry-secs")
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(3.0)
@@ -895,6 +905,15 @@ fn cmd_lns(args: &[String]) {
             } else {
                 String::new()
             };
+            let sym_str = if self_dual == SelfDualPolicy::Near {
+                if sym_lag1 {
+                    format!(" · near(b={sym_defect},lag1)")
+                } else {
+                    format!(" · near(b={sym_defect})")
+                }
+            } else {
+                String::new()
+            };
             let target_str = match marathon_mode {
                 MarathonMode::ReduceSize => label.clone(),
                 MarathonMode::CompressDepth { target_delta } => {
@@ -912,7 +931,7 @@ fn cmd_lns(args: &[String]) {
                 }
             };
             format!(
-                "{target_str} · {}+{} · {spans_str}L · {to_str}{k_str}{orb_str} · {dur_str}",
+                "{target_str} · {}+{} · {spans_str}L · {to_str}{k_str}{orb_str}{sym_str} · {dur_str}",
                 c0.len(),
                 c1.len()
             )
@@ -952,7 +971,7 @@ fn cmd_lns(args: &[String]) {
             ccd0_cpus,
             ccd1_cpus,
         };
-        let _ = run_split_ccd_marathon(&mcfg, &a2, &mut telemetry);
+        let _ = run_split_ccd_marathon_with_p5(&mcfg, &p5, &a2, &mut telemetry);
         return;
     }
 
@@ -995,7 +1014,7 @@ fn cmd_lns(args: &[String]) {
     let self_dual_policy = parse_flag_value(args, "--self-dual")
         .map(|s| {
             SelfDualPolicy::parse(&s).unwrap_or_else(|| {
-                eprintln!("unknown --self-dual '{s}' (expected auto|on|off)");
+                eprintln!("unknown --self-dual '{s}' (expected auto|on|off|near)");
                 process::exit(2);
             })
         })

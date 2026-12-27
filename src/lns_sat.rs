@@ -94,6 +94,81 @@ pub enum WindowEncoding {
     Layer,
 }
 
+/// Symmetry constraint mode for Layer-form SAT-LNS windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SymmetryMode {
+    /// No reflection-symmetry constraint (full asymmetric search).
+    #[default]
+    None,
+    /// Strict even-`N` layer-by-layer self-duality (halves orbit variables; skips redundant
+    /// `dual(v)` vectors when the fixed tail is also self-dual; forces odd-`N` middle wire idle).
+    StrictSelfDual,
+    /// Partial / staggered reflection symmetry (ideal for odd `N`): unlocks the middle wire
+    /// `m = (n-1)/2`, keeps `g(l, c)` and `g(l, mirror(c))` distinct (so `dual(v)` is NEVER
+    /// skipped!), and constrains the non-mid non-self-mirror defect count `sum(d) <= sym_defect`.
+    /// When `lag1` is `true`, uses staggered `lag <= 1` reflection matching (`[l-1..=l+1]`).
+    NearSelfDual { sym_defect: usize, lag1: bool },
+}
+
+/// Computes the exact non-middle, non-self-mirror reflection defect of `layers` on `n` wires
+/// under the wire-reversal involution `i <-> n - 1 - i`.
+///
+/// - When `lag1 == false`: counts unordered non-mid non-self-mirror orbits `{c, mirror(c)}`
+///   in each layer where exactly one of `{c, mirror(c)}` is present.
+/// - When `lag1 == true`: counts non-mid non-self-mirror comparators `(l, c)` whose mirror
+///   does not appear in any layer `l' in [l-1 ..= l+1]` within `layers`.
+///
+/// Note: for odd `n`, comparators touching the middle wire `m = n / 2` are excluded so
+/// unlocking `m` incurs zero defect penalty.
+pub fn window_mirror_defect(n: usize, layers: &[Vec<Comparator>], lag1: bool) -> usize {
+    let mid = n / 2;
+    let is_odd = (n & 1) == 1;
+    let touches_mid = |c: Comparator| is_odd && (c.i as usize == mid || c.j as usize == mid);
+
+    if !lag1 {
+        let mut defect = 0usize;
+        for layer in layers {
+            let lset: HashSet<Comparator> = layer.iter().copied().collect();
+            let mut seen_orb: HashSet<Comparator> = HashSet::new();
+            for &c in layer {
+                let mc = mirror_comparator(n, c);
+                if c == mc || touches_mid(c) {
+                    continue;
+                }
+                let canon = if (mc.i, mc.j) < (c.i, c.j) { mc } else { c };
+                if !seen_orb.insert(canon) {
+                    continue;
+                }
+                if lset.contains(&c) != lset.contains(&mc) {
+                    defect += 1;
+                }
+            }
+        }
+        defect
+    } else {
+        let sets: Vec<HashSet<Comparator>> = layers
+            .iter()
+            .map(|l| l.iter().copied().collect())
+            .collect();
+        let mut defect = 0usize;
+        for (li, layer) in layers.iter().enumerate() {
+            let lo = li.saturating_sub(1);
+            let hi = (li + 1).min(layers.len().saturating_sub(1));
+            for &c in layer {
+                let mc = mirror_comparator(n, c);
+                if c == mc || touches_mid(c) {
+                    continue;
+                }
+                let matched = sets[lo..=hi].iter().any(|s| s.contains(&mc));
+                if !matched {
+                    defect += 1;
+                }
+            }
+        }
+        defect
+    }
+}
+
 /// Configuration for [`optimize_window`].
 #[derive(Clone, Debug)]
 pub struct LnsConfig {
@@ -233,6 +308,7 @@ struct ExtractedWindow {
     suffix_first_on_wire: Vec<Option<Comparator>>,
     use_layer_form: bool,
     self_dual: bool,
+    sym_mode: SymmetryMode,
 }
 
 fn compute_last_on_wire(n: usize, comps: &[Comparator]) -> Vec<Option<Comparator>> {
@@ -262,8 +338,9 @@ fn extract_window(
     geom: &WindowGeometry,
     cfg: &LnsConfig,
     extra_layers: usize,
-    self_dual_req: bool,
+    sym_mode: SymmetryMode,
 ) -> Option<ExtractedWindow> {
+    let self_dual_req = matches!(sym_mode, SymmetryMode::StrictSelfDual);
     let n = net.n;
     let total = net.comparators.len();
     if total == 0 || n <= 1 {
@@ -442,6 +519,7 @@ fn extract_window(
     }
 
     let use_layer_form = self_dual_req
+        || matches!(sym_mode, SymmetryMode::NearSelfDual { .. })
         || match (cfg.encoding, cfg.mode) {
             (WindowEncoding::Slot, _) => false,
             (WindowEncoding::Layer, _) => true,
@@ -557,6 +635,12 @@ fn extract_window(
     let prefix_last_on_wire = compute_last_on_wire(n, &prefix);
     let suffix_first_on_wire = compute_first_on_wire(n, &suffix);
 
+    let eff_sym_mode = if use_layer_form {
+        sym_mode
+    } else {
+        SymmetryMode::None
+    };
+
     Some(ExtractedWindow {
         n,
         prefix,
@@ -569,7 +653,8 @@ fn extract_window(
         prefix_last_on_wire,
         suffix_first_on_wire,
         use_layer_form,
-        self_dual: self_dual_req && use_layer_form,
+        self_dual: matches!(eff_sym_mode, SymmetryMode::StrictSelfDual),
+        sym_mode: eff_sym_mode,
     })
 }
 
@@ -1041,6 +1126,13 @@ fn build_window_topology(
                 }
 
                 segments.push(EncodedSegment::Layers { layer_lits, unused });
+                // For NearSelfDual (e.g. odd-N), keep middle wire m=(n-1)/2 active and enforce
+                // a bounded Sinz cardinality cap on non-mid non-self-mirror reflection defects.
+                if let SymmetryMode::NearSelfDual { sym_defect, lag1 } = win.sym_mode {
+                    if let Some(EncodedSegment::Layers { layer_lits, .. }) = segments.last() {
+                        encode_near_self_dual_defect(cnf, n, layer_lits, sym_defect, lag1);
+                    }
+                }
             }
         }
     }
@@ -1108,6 +1200,92 @@ fn build_window_topology(
         card_assump_primary,
         card_assump_neutral,
         card_warm_neutral_armed,
+    }
+}
+
+/// Encodes the partial or staggered (`lag <= 1`) reflection-defect budget `sum(d) <= sym_defect`
+/// for non-middle, non-self-mirror comparator literals in a `MutableLayers` block.
+///
+/// Soundness invariants:
+/// - For odd `n`, comparators touching the center wire `m = n / 2` are never penalized.
+/// - Self-mirror comparators `(i, n - 1 - i)` are never penalized.
+/// - `g(l, c)` and `g(l, mirror(c))` remain distinct variables, so callers MUST NOT skip
+///   `dual(v)` counterexamples when `sym_defect > 0` (enforced by `win.self_dual == false`).
+fn encode_near_self_dual_defect(
+    cnf: &mut CnfBuilder,
+    n: usize,
+    layer_lits: &[Vec<(Comparator, Lit)>],
+    sym_defect: usize,
+    lag1: bool,
+) {
+    let mid = n / 2;
+    let is_odd = (n & 1) == 1;
+    let touches_mid = |c: Comparator| is_odd && (c.i as usize == mid || c.j as usize == mid);
+    let mut defect_lits: Vec<Lit> = Vec::new();
+
+    if !lag1 {
+        for choices in layer_lits {
+            let map: std::collections::HashMap<Comparator, Lit> =
+                choices.iter().copied().collect();
+            let mut seen_orb: HashSet<Comparator> = HashSet::new();
+            for &(c, lit) in choices {
+                let mc = mirror_comparator(n, c);
+                if c == mc || touches_mid(c) {
+                    continue;
+                }
+                let canon = if (mc.i, mc.j) < (c.i, c.j) { mc } else { c };
+                if !seen_orb.insert(canon) {
+                    continue;
+                }
+                if let Some(&mlit) = map.get(&mc) {
+                    let d = cnf.new_var();
+                    // Lower-bound implication d >= (lit XOR mlit); exactness unnecessary for sum(d) <= b.
+                    cnf.add_ternary(!lit, mlit, d);
+                    cnf.add_ternary(lit, !mlit, d);
+                    defect_lits.push(d);
+                } else {
+                    // Mirror comparator is pruned (always 0 in this layer): defect iff `lit` fires.
+                    defect_lits.push(lit);
+                }
+            }
+        }
+    } else {
+        let maps: Vec<std::collections::HashMap<Comparator, Lit>> = layer_lits
+            .iter()
+            .map(|choices| choices.iter().copied().collect())
+            .collect();
+        let num_layers = layer_lits.len();
+        for (li, choices) in layer_lits.iter().enumerate() {
+            let lo = li.saturating_sub(1);
+            let hi = (li + 1).min(num_layers.saturating_sub(1));
+            for &(c, lit) in choices {
+                let mc = mirror_comparator(n, c);
+                if c == mc || touches_mid(c) {
+                    continue;
+                }
+                let mut mirrors = Vec::with_capacity(3);
+                for map in &maps[lo..=hi] {
+                    if let Some(&mlit) = map.get(&mc) {
+                        mirrors.push(mlit);
+                    }
+                }
+                if mirrors.is_empty() {
+                    defect_lits.push(lit);
+                } else {
+                    let d = cnf.new_var();
+                    let mut cl = Vec::with_capacity(mirrors.len() + 2);
+                    cl.push(!lit);
+                    cl.push(d);
+                    cl.extend_from_slice(&mirrors);
+                    cnf.add_clause(&cl);
+                    defect_lits.push(d);
+                }
+            }
+        }
+    }
+
+    if sym_defect < defect_lits.len() {
+        encode_at_most_k_sinz(cnf, &defect_lits, sym_defect);
     }
 }
 
@@ -1393,13 +1571,31 @@ pub fn optimize_window_with_selector(
     self_dual: bool,
     selector: &mut CegarSelector,
 ) -> LnsResult {
+    let sym_mode = if self_dual {
+        SymmetryMode::StrictSelfDual
+    } else {
+        SymmetryMode::None
+    };
+    optimize_window_with_symmetry(net, geom, cfg, extra_layers, sym_mode, selector)
+}
+
+/// Same as [`optimize_window_with_selector`], accepting an explicit [`SymmetryMode`]
+/// (including [`SymmetryMode::NearSelfDual`] for odd-`N` partial/staggered reflection symmetry).
+pub fn optimize_window_with_symmetry(
+    net: &Network,
+    geom: &WindowGeometry,
+    cfg: &LnsConfig,
+    extra_layers: usize,
+    sym_mode: SymmetryMode,
+    selector: &mut CegarSelector,
+) -> LnsResult {
     let outer_start = Instant::now();
     let (mut base_res, phase_a_unsat, orig_suffix) = optimize_window_single_suffix(
         net,
         geom,
         cfg,
         extra_layers,
-        self_dual,
+        sym_mode,
         None,
         selector,
     );
@@ -1451,7 +1647,7 @@ pub fn optimize_window_with_selector(
             geom,
             &vcfg,
             extra_layers,
-            self_dual,
+            sym_mode,
             Some(&variant.suffix),
             selector,
         );
@@ -1485,12 +1681,17 @@ pub fn optimize_window_with_suffix_override(
     suffix_override: &[Comparator],
     selector: &mut CegarSelector,
 ) -> LnsResult {
+    let sym_mode = if self_dual {
+        SymmetryMode::StrictSelfDual
+    } else {
+        SymmetryMode::None
+    };
     let (mut res, _, _) = optimize_window_single_suffix(
         net,
         geom,
         cfg,
         extra_layers,
-        self_dual,
+        sym_mode,
         Some(suffix_override),
         selector,
     );
@@ -1506,7 +1707,7 @@ fn optimize_window_single_suffix(
     geom: &WindowGeometry,
     cfg: &LnsConfig,
     extra_layers: usize,
-    self_dual: bool,
+    sym_mode: SymmetryMode,
     suffix_override: Option<&[Comparator]>,
     selector: &mut CegarSelector,
 ) -> (LnsResult, bool, Option<Vec<Comparator>>) {
@@ -1517,7 +1718,7 @@ fn optimize_window_single_suffix(
     let is_suffix_override = suffix_override.is_some();
 
     let t_op = Instant::now();
-    let Some(mut win) = extract_window(net, geom, cfg, extra_layers, self_dual) else {
+    let Some(mut win) = extract_window(net, geom, cfg, extra_layers, sym_mode) else {
         telemetry.timers.t_op_extract_ms += t_op.elapsed().as_secs_f64() * 1000.0;
         return (
             LnsResult {

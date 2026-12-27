@@ -34,8 +34,8 @@ use crate::evolver::{
     sorter_hunter_walk_with_control,
 };
 use crate::lns_sat::{
-    LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry, estimate_window_difficulty,
-    generate_layer_windows, optimize_window_with_selector,
+    LnsConfig, LnsMode, LnsStatus, SymmetryMode, WindowEncoding, WindowGeometry,
+    estimate_window_difficulty, generate_layer_windows, optimize_window_with_symmetry,
 };
 use crate::network::{Comparator, MAX_SWAR_N, Network, SWAR_BASIS};
 use crate::telemetry::{
@@ -57,6 +57,9 @@ pub enum SelfDualPolicy {
     On,
     /// Always run asymmetric `self_dual=false` sweeps.
     Off,
+    /// Partial / staggered reflection symmetry (unlocks odd-`N` middle wire `m = (n-1)/2`
+    /// with bounded non-mid defect budget `sym_defect`; never skips `dual(v)`).
+    Near,
 }
 
 impl SelfDualPolicy {
@@ -65,6 +68,7 @@ impl SelfDualPolicy {
             "auto" => Some(Self::Auto),
             "on" | "true" | "1" => Some(Self::On),
             "off" | "false" | "0" => Some(Self::Off),
+            "near" => Some(Self::Near),
             _ => None,
         }
     }
@@ -74,6 +78,25 @@ impl SelfDualPolicy {
             Self::Auto => "auto",
             Self::On => "on",
             Self::Off => "off",
+            Self::Near => "near",
+        }
+    }
+}
+
+/// Optional Wave 2 Phase 5 (`P5a` odd-`N` near-self-dual) options for marathon runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarathonP5Options {
+    /// Bounded non-mid non-self-mirror reflection defect budget for [`SelfDualPolicy::Near`].
+    pub sym_defect: usize,
+    /// Use staggered `lag <= 1` reflection matching for [`SelfDualPolicy::Near`].
+    pub sym_lag1: bool,
+}
+
+impl Default for MarathonP5Options {
+    fn default() -> Self {
+        Self {
+            sym_defect: 3,
+            sym_lag1: false,
         }
     }
 }
@@ -1218,23 +1241,52 @@ pub fn build_marathon_windows_for_mode(
     max_window_k: usize,
     mode: MarathonMode,
 ) -> Vec<ScheduledWindow> {
+    build_marathon_windows_full(
+        net,
+        layer_spans,
+        policy,
+        base_seed,
+        max_window_k,
+        mode,
+        MarathonP5Options::default(),
+    )
+}
+
+/// Full window builder accepting [`MarathonP5Options`] (`P5a` odd-`N` near-self-dual).
+pub fn build_marathon_windows_full(
+    net: &Network,
+    layer_spans: &[usize],
+    policy: SelfDualPolicy,
+    base_seed: u64,
+    max_window_k: usize,
+    mode: MarathonMode,
+    p5: MarathonP5Options,
+) -> Vec<ScheduledWindow> {
     let is_even = (net.n & 1) == 0;
     let is_sd_net = net.is_self_dual();
-    let sd_modes: Vec<bool> = match (is_even, policy) {
-        (false, _) => vec![false],
-        (true, SelfDualPolicy::Off) => vec![false],
+    let sym_modes: Vec<SymmetryMode> = match (is_even, policy) {
+        (false, SelfDualPolicy::Near) => vec![SymmetryMode::NearSelfDual {
+            sym_defect: p5.sym_defect,
+            lag1: p5.sym_lag1,
+        }],
+        (false, _) => vec![SymmetryMode::None],
+        (true, SelfDualPolicy::Off) => vec![SymmetryMode::None],
+        (true, SelfDualPolicy::Near) => vec![SymmetryMode::NearSelfDual {
+            sym_defect: p5.sym_defect,
+            lag1: p5.sym_lag1,
+        }],
         (true, SelfDualPolicy::On) => {
             if is_sd_net {
-                vec![true]
+                vec![SymmetryMode::StrictSelfDual]
             } else {
-                vec![false]
+                vec![SymmetryMode::None]
             }
         }
         (true, SelfDualPolicy::Auto) => {
             if is_sd_net {
-                vec![true, false]
+                vec![SymmetryMode::StrictSelfDual, SymmetryMode::None]
             } else {
-                vec![false]
+                vec![SymmetryMode::None]
             }
         }
     };
@@ -1247,7 +1299,8 @@ pub fn build_marathon_windows_for_mode(
     } else {
         max_window_k
     };
-    for &sd in &sd_modes {
+    for &sym_mode in &sym_modes {
+        let sd = matches!(sym_mode, SymmetryMode::StrictSelfDual);
         for &span in layer_spans {
             if span == 0 || span > net.depth() {
                 continue;
@@ -1314,6 +1367,7 @@ pub fn build_marathon_windows_for_mode(
                     geom,
                     extra_layers: 0,
                     self_dual: sd,
+                    sym_mode,
                     seed: base_seed.wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                     priority,
                 });
@@ -1333,6 +1387,7 @@ pub struct ScheduledWindow {
     pub geom: WindowGeometry,
     pub extra_layers: usize,
     pub self_dual: bool,
+    pub sym_mode: SymmetryMode,
     pub seed: u64,
     pub priority: u64,
 }
@@ -1353,6 +1408,7 @@ struct WindowCompletion {
     cegar_rounds: usize,
     status: LnsStatus,
     self_dual: bool,
+    sym_mode: SymmetryMode,
     knuth_attempts: usize,
     knuth_hit: bool,
     /// Optional follow-up neutral jump discovered at current depth after a fast `CompressDepth` UNSAT.
@@ -1415,6 +1471,7 @@ impl SharedTargetControl {
         base_seed: u64,
         max_window_k: usize,
         mode: MarathonMode,
+        p5: MarathonP5Options,
     ) {
         let ep = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.active_target_idx
@@ -1433,13 +1490,14 @@ impl SharedTargetControl {
         self.queue.reset_with_seed(seed);
 
         let arc_net = Arc::new(seed.clone());
-        let wins = build_marathon_windows_for_mode(
+        let wins = build_marathon_windows_full(
             seed,
             layer_spans,
             policy,
             base_seed ^ ep,
             max_window_k,
             mode,
+            p5,
         );
         if wins.is_empty() {
             self.empty_warned.store(true, Ordering::Release);
@@ -1487,6 +1545,7 @@ impl SharedTargetControl {
         seed_mix: u64,
         max_window_k: usize,
         mode: MarathonMode,
+        p5: MarathonP5Options,
     ) {
         let ep = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let idx = self.active_target_idx.load(Ordering::Acquire) as usize;
@@ -1503,13 +1562,14 @@ impl SharedTargetControl {
         self.queue.reset_with_seed(new_best);
 
         let arc_net = Arc::new(new_best.clone());
-        let wins = build_marathon_windows_for_mode(
+        let wins = build_marathon_windows_full(
             new_best,
             layer_spans,
             policy,
             seed_mix ^ ep,
             max_window_k,
             mode,
+            p5,
         );
         let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
         wq.clear();
@@ -1540,6 +1600,7 @@ impl SharedTargetControl {
         seed_counter: &AtomicU64,
         max_window_k: usize,
         mode: MarathonMode,
+        p5: MarathonP5Options,
     ) -> Option<WindowWorkItem> {
         // Fast path: pop next window from active queue without contending on refill_lock.
         {
@@ -1566,7 +1627,15 @@ impl SharedTargetControl {
             .pop_next_basin()
             .unwrap_or_else(|| self.elite_seed.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let mix = seed_counter.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-        let wins = build_marathon_windows_for_mode(&basin_net, layer_spans, policy, mix, max_window_k, mode);
+        let wins = build_marathon_windows_full(
+            &basin_net,
+            layer_spans,
+            policy,
+            mix,
+            max_window_k,
+            mode,
+            p5,
+        );
         if wins.is_empty() {
             if !self.empty_warned.swap(true, Ordering::AcqRel) {
                 eprintln!(
@@ -1733,6 +1802,17 @@ pub fn run_split_ccd_marathon(
     a2: &A2Runtime,
     telemetry: &mut VisualisPublisher,
 ) -> MarathonSummary {
+    run_split_ccd_marathon_with_p5(cfg, &MarathonP5Options::default(), a2, telemetry)
+}
+
+/// Same as [`run_split_ccd_marathon`], accepting explicit [`MarathonP5Options`].
+pub fn run_split_ccd_marathon_with_p5(
+    cfg: &MarathonConfig,
+    p5: &MarathonP5Options,
+    a2: &A2Runtime,
+    telemetry: &mut VisualisPublisher,
+) -> MarathonSummary {
+    let p5 = *p5;
     assert!(!cfg.targets.is_empty(), "marathon requires at least one target");
     let topo = CpuTopology::detect();
     let quota = detect_cgroup_cpu_quota();
@@ -1826,6 +1906,7 @@ pub fn run_split_ccd_marathon(
         cfg.seed,
         max_window_k,
         mode,
+        p5,
     );
 
     println!(
@@ -1900,7 +1981,15 @@ pub fn run_split_ccd_marathon(
         },
         ConfigRow {
             key: "self_dual".to_string(),
-            value: cfg.self_dual.as_str().to_string(),
+            value: if cfg.self_dual == SelfDualPolicy::Near {
+                if p5.sym_lag1 {
+                    format!("near(b={},lag1)", p5.sym_defect)
+                } else {
+                    format!("near(b={})", p5.sym_defect)
+                }
+            } else {
+                cfg.self_dual.as_str().to_string()
+            },
         },
         ConfigRow {
             key: "layer_spans".to_string(),
@@ -2095,7 +2184,7 @@ pub fn run_split_ccd_marathon(
                 hunter_burst_idx
             };
             let walk_self_dual = match (is_even, ev_self_dual) {
-                (false, _) | (true, SelfDualPolicy::Off) => false,
+                (false, _) | (true, SelfDualPolicy::Off) | (true, SelfDualPolicy::Near) => false,
                 (true, SelfDualPolicy::On) => elite.is_self_dual(),
                 (true, SelfDualPolicy::Auto) => (mode_parity & 1) == 0 && elite.is_self_dual(),
             };
@@ -2237,7 +2326,7 @@ pub fn run_split_ccd_marathon(
                 if remaining_ms < 250 {
                     break;
                 }
-                let Some(item) = w_shared.next_window(&w_spans, w_policy, &w_seed_ctr, max_window_k, mode) else {
+                let Some(item) = w_shared.next_window(&w_spans, w_policy, &w_seed_ctr, max_window_k, mode, p5) else {
                     thread::sleep(Duration::from_millis(250));
                     continue;
                 };
@@ -2307,12 +2396,12 @@ pub fn run_split_ccd_marathon(
                     knuth_orbit_budget: eff_knuth_orbit,
                     ..Default::default()
                 };
-                let res = optimize_window_with_selector(
+                let res = optimize_window_with_symmetry(
                     &item.basin,
                     &item.window.geom,
                     &wcfg,
                     item.window.extra_layers,
-                    item.window.self_dual,
+                    item.window.sym_mode,
                     &mut selector,
                 );
 
@@ -2351,12 +2440,12 @@ pub fn run_split_ccd_marathon(
                             adaptive_cutoff: true,
                             ..Default::default()
                         };
-                        let nres = optimize_window_with_selector(
+                        let nres = optimize_window_with_symmetry(
                             &item.basin,
                             &sub_geom,
                             &ncfg,
                             0,
-                            item.window.self_dual,
+                            item.window.sym_mode,
                             &mut selector,
                         );
                         if nres.status == LnsStatus::Neutral {
@@ -2374,6 +2463,7 @@ pub fn run_split_ccd_marathon(
                     cegar_rounds: res.telemetry.cegar_rounds,
                     status: res.status,
                     self_dual: item.window.self_dual,
+                    sym_mode: item.window.sym_mode,
                     knuth_attempts: res.knuth_orbit_attempted,
                     knuth_hit: res.knuth_orbit_hit,
                     neutral_followup,
@@ -2584,6 +2674,7 @@ pub fn run_split_ccd_marathon(
                 cfg.seed ^ *records_found,
                 max_window_k,
                 mode,
+                p5,
             );
         }
         true
@@ -2801,10 +2892,10 @@ pub fn run_split_ccd_marathon(
                 clauses: w.clauses as i64,
                 cegar_rounds: w.cegar_rounds as i64,
                 status: format!("{:?}", w.status).to_ascii_uppercase(),
-                self_dual: if w.self_dual {
-                    "self-dual".to_string()
-                } else {
-                    "asymmetric".to_string()
+                self_dual: match w.sym_mode {
+                    SymmetryMode::StrictSelfDual => "self-dual".to_string(),
+                    SymmetryMode::NearSelfDual { .. } => "near-sd".to_string(),
+                    SymmetryMode::None => "asymmetric".to_string(),
                 },
             });
         }
@@ -2824,6 +2915,7 @@ pub fn run_split_ccd_marathon(
                 cfg.seed.wrapping_add(total_windows),
                 max_window_k,
                 mode,
+                p5,
             );
             telemetry.record_event(EventRow {
                 time: now_utc_rfc3339(),
@@ -3050,10 +3142,10 @@ pub fn run_split_ccd_marathon(
             clauses: w.clauses as i64,
             cegar_rounds: w.cegar_rounds as i64,
             status: format!("{:?}", w.status).to_ascii_uppercase(),
-            self_dual: if w.self_dual {
-                "self-dual".to_string()
-            } else {
-                "asymmetric".to_string()
+            self_dual: match w.sym_mode {
+                SymmetryMode::StrictSelfDual => "self-dual".to_string(),
+                SymmetryMode::NearSelfDual { .. } => "near-sd".to_string(),
+                SymmetryMode::None => "asymmetric".to_string(),
             },
         });
     }
@@ -3261,6 +3353,7 @@ mod tests {
         assert_eq!(SelfDualPolicy::parse("auto"), Some(SelfDualPolicy::Auto));
         assert_eq!(SelfDualPolicy::parse("on"), Some(SelfDualPolicy::On));
         assert_eq!(SelfDualPolicy::parse("off"), Some(SelfDualPolicy::Off));
+        assert_eq!(SelfDualPolicy::parse("near"), Some(SelfDualPolicy::Near));
         assert_eq!(SelfDualPolicy::parse("bogus"), None);
     }
 
@@ -3383,7 +3476,14 @@ mod tests {
             let b = Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
                 b.wait();
-                s.next_window(&[3], SelfDualPolicy::Auto, &sc, 0, MarathonMode::ReduceSize)
+                s.next_window(
+                    &[3],
+                    SelfDualPolicy::Auto,
+                    &sc,
+                    0,
+                    MarathonMode::ReduceSize,
+                    MarathonP5Options::default(),
+                )
             }));
         }
         let popped: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
