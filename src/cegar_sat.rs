@@ -18,7 +18,7 @@ use crate::sat_common::{
     encode_comparator_guarded_signal, encode_exactly_one, encode_passthrough_guarded_signal,
     generate_seed_vectors, is_slice_self_dual, select_diverse_vectors,
 };
-use crate::verifier::{collect_failing_inputs_diverse, verify_exhaustive_swar_comparators};
+use crate::verifier::{verify_and_sample_failures, verify_exhaustive_swar_comparators};
 
 /// Canonical prefix choice for exact synthesis.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -707,8 +707,10 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
                 let mut full = prefix.clone();
                 full.extend(tail);
 
-                let ver = verify_exhaustive_swar_comparators(n, &full);
-                if ver.valid {
+                let sample_cap = (cfg.batch_size * 8).max(128);
+                let (first_failure, raw_fail) =
+                    verify_and_sample_failures(n, &full, sample_cap);
+                if first_failure.is_none() {
                     let net = Network::new(n, full).canonicalize_layers();
                     telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
                     if cfg.max_size.is_none_or(|ms| net.size() <= ms)
@@ -725,8 +727,6 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
                 }
 
                 // Collect diverse raw counterexamples x*, map to P(x*) in O(P).
-                let sample_cap = (cfg.batch_size * 8).max(128);
-                let raw_fail = collect_failing_inputs_diverse(n, &full, sample_cap);
                 telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
 
                 let t_cnf = Instant::now();
@@ -750,7 +750,7 @@ pub fn synthesize_cegar(cfg: &CegarConfig) -> CegarResult {
                 );
                 if batch.is_empty() {
                     // Fallback: grab any counterexample mapped through P.
-                    if let Some(x0) = ver.first_counterexample {
+                    if let Some(x0) = first_failure {
                         let mut v = x0;
                         for &c in &prefix {
                             v = c.apply_u32(v);

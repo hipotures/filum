@@ -675,6 +675,25 @@ pub fn collect_failing_inputs_diverse(
     if max_examples == 1 {
         return verify_slice_fast_or_ce(n, comparators).into_iter().collect();
     }
+    verify_and_sample_failures(n, comparators, max_examples).1
+}
+
+/// Scan the entire input space unless failure is established and all buckets
+/// are full. CEGAR needs the first failure in input order for its fallback,
+/// which can differ from the first sample in Hamming-weight order.
+pub(crate) fn verify_and_sample_failures(
+    n: usize,
+    comparators: &[Comparator],
+    max_examples: usize,
+) -> (Option<u32>, Vec<u32>) {
+    assert!(max_examples >= 2);
+    for &c in comparators {
+        assert!(c.is_valid(n), "invalid comparator {c} for n={n}");
+    }
+    if n <= 1 {
+        return (None, Vec::new());
+    }
+    let mut first = None;
     assert!(n <= MAX_SWAR_N, "SWAR verifier supports n <= {MAX_SWAR_N}, got {n}");
     let chunks = if n >= 6 { 1u64 << (n - 6) } else { 1u64 };
     let valid_mask = if n >= 6 { !0u64 } else { (1u64 << (1usize << n)) - 1 };
@@ -692,6 +711,9 @@ pub fn collect_failing_inputs_diverse(
             comp.apply_swar(&mut wires);
         }
         let mut bad = unsorted_lane_mask(&wires, n) & valid_mask;
+        if bad != 0 && first.is_none() {
+            first = Some(((chunk << 6) | bad.trailing_zeros() as u64) as u32);
+        }
         while bad != 0 {
             let lane = bad.trailing_zeros();
             bad &= bad - 1;
@@ -710,6 +732,10 @@ pub fn collect_failing_inputs_diverse(
         }
     }
 
+    if first.is_none() {
+        return (None, Vec::new());
+    }
+
     // Round-robin across Hamming weights, starting from the middle weights (hardest).
     let mut order: Vec<usize> = (1..n).collect();
     let mid = n / 2;
@@ -724,7 +750,7 @@ pub fn collect_failing_inputs_diverse(
                 out.push(v);
                 added = true;
                 if out.len() >= max_examples {
-                    return out;
+                    return (first, out);
                 }
             }
         }
@@ -733,7 +759,7 @@ pub fn collect_failing_inputs_diverse(
         }
         round += 1;
     }
-    out
+    (first, out)
 }
 
 /// Checks whether a scalar `n`-bit value `x` has non-decreasing bits `b_0 <= b_1 <= ... <= b_{n-1}`.
@@ -787,6 +813,25 @@ pub fn verify_exhaustive_scalar(n: usize, comparators: &[(usize, usize)]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cegar_preserves_first_failure_and_weight_order() {
+        // The middle weight is sampled first, but the fallback must be input 1.
+        assert_eq!(
+            verify_and_sample_failures(4, &[], 4),
+            (Some(1), vec![3, 1, 7, 5])
+        );
+        let net = crate::baselines::builtin_network(10).unwrap();
+        assert_eq!(verify_and_sample_failures(10, &net.comparators, 64), (None, vec![]));
+        for i in 0..net.size() {
+            let mut gates = net.comparators.clone();
+            gates.remove(i);
+            let expected = verify_exhaustive_swar_comparators(10, &gates);
+            let (first, samples) = verify_and_sample_failures(10, &gates, 64);
+            assert_eq!(first, expected.first_counterexample);
+            assert_eq!(samples.len(), expected.unsorted_count.min(64) as usize);
+        }
+    }
 
     #[test]
     fn test_swar_matches_scalar_valid_and_invalid() {

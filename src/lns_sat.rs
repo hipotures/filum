@@ -41,7 +41,7 @@ use crate::sat_common::{
 };
 use crate::topology::{CpuTopology, SchedMode, ScopedAffinity, pin_current_thread_to_cpu};
 use crate::verifier::{
-    collect_failing_inputs_diverse, verify_exhaustive_scalar, verify_exhaustive_swar_comparators,
+    verify_and_sample_failures, verify_exhaustive_scalar, verify_exhaustive_swar_comparators,
 };
 
 /// Geometry of the extracted window `M` inside `P o M o S`.
@@ -1767,7 +1767,7 @@ fn optimize_window_single_suffix(
     // the entire fixed tail (fixed crossing gates + suffix S) is itself layer-by-layer self-dual.
     let fixed_suffix_is_self_dual =
         win.self_dual && is_slice_self_dual(win.n, &fixed_mid_and_suffix);
-    let op_bitset_dual = (win.self_dual && !fixed_suffix_is_self_dual).then(|| op_bitset_ref.clone());
+    let op_bitset_dual = (win.self_dual && !fixed_suffix_is_self_dual).then_some(op_bitset_ref);
     // When `fixed_mid_and_suffix` is empty (tail window), every unsorted vector in O(P) fails.
     let failing_ps_count = if fixed_mid_and_suffix.is_empty() {
         op_unsorted.len()
@@ -1877,7 +1877,7 @@ fn optimize_window_single_suffix(
                 tested_set.insert(dual_vector(win.n, v));
             }
         }
-        if let Some(ref bs) = op_bitset_dual {
+        if let Some(bs) = op_bitset_dual {
             let dv = dual_vector(win.n, v);
             if bs.contains(dv) && !is_sorted_bits(dv as u64, win.n) && tested_set.insert(dv) {
                 encode_window_vector(&mut cnf, &topo, &win.suffix, dv, use_monotone);
@@ -1995,9 +1995,11 @@ fn optimize_window_single_suffix(
                 full.extend_from_slice(&mid);
                 full.extend_from_slice(&win.suffix);
 
-                // Exhaustive 2^N ground-truth verification!
-                let ver = verify_exhaustive_swar_comparators(win.n, &full);
-                if ver.valid {
+                // A passing candidate must sort all 2^N inputs.
+                let sample_cap = (cfg.batch_size * 8).max(128);
+                let (first_failure, raw_fail) =
+                    verify_and_sample_failures(win.n, &full, sample_cap);
+                if first_failure.is_none() {
                     let (candidate, _pruned) = Network::new(win.n, full).prune_redundant();
                     telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
                     let new_size = candidate.size();
@@ -2076,15 +2078,9 @@ fn optimize_window_single_suffix(
                     continue;
                 }
 
-                // Collect diverse failing inputs x*, map through prefix P to get P(x*) in O(P)!
-                let sample_cap = (cfg.batch_size * 8).max(128);
-                let raw_fail = collect_failing_inputs_diverse(win.n, &full, sample_cap);
                 telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
 
                 let t_cnf = Instant::now();
-                let mut mid_plus_suffix = Vec::with_capacity(mid.len() + win.suffix.len());
-                mid_plus_suffix.extend_from_slice(&mid);
-                mid_plus_suffix.extend_from_slice(&win.suffix);
 
                 let mut mapped_fail: Vec<u32> = Vec::with_capacity(raw_fail.len());
                 for x in raw_fail {
@@ -2099,11 +2095,11 @@ fn optimize_window_single_suffix(
                     &mapped_fail,
                     &tested_set,
                     cfg.batch_size,
-                    Some(&mid_plus_suffix),
+                    Some(&full[win.prefix.len()..]),
                     cfg.seed.wrapping_add(round as u64 * 31),
                 );
                 if batch.is_empty() {
-                    if let Some(x0) = ver.first_counterexample {
+                    if let Some(x0) = first_failure {
                         let px = propagate_fixed_u32(&win.prefix, x0);
                         if tested_set.insert(px) {
                             encode_window_vector(&mut cnf, &topo, &win.suffix, px, use_monotone);
@@ -2123,7 +2119,7 @@ fn optimize_window_single_suffix(
                                 tested_set.insert(dual_vector(win.n, px));
                             }
                         }
-                        if let Some(ref bs) = op_bitset_dual {
+                        if let Some(bs) = op_bitset_dual {
                             let dpx = dual_vector(win.n, px);
                             if bs.contains(dpx)
                                 && !is_sorted_bits(dpx as u64, win.n)
@@ -2196,8 +2192,10 @@ fn optimize_window_single_suffix(
                         full.extend_from_slice(&mid);
                         full.extend_from_slice(&win.suffix);
 
-                        let ver = verify_exhaustive_swar_comparators(win.n, &full);
-                        if ver.valid {
+                        let sample_cap = (cfg.batch_size * 4).max(64);
+                        let (first_failure, raw_fail) =
+                            verify_and_sample_failures(win.n, &full, sample_cap);
+                        if first_failure.is_none() {
                             let (candidate, _pruned) =
                                 Network::new(win.n, full).prune_redundant();
                             telemetry.timers.t_cegar_verify_ms +=
@@ -2224,15 +2222,10 @@ fn optimize_window_single_suffix(
                         }
 
                         // Refine CEGAR counterexamples inside the warm solver.
-                        let sample_cap = (cfg.batch_size * 4).max(64);
-                        let raw_fail = collect_failing_inputs_diverse(win.n, &full, sample_cap);
                         telemetry.timers.t_cegar_verify_ms +=
                             t_ver.elapsed().as_secs_f64() * 1000.0;
 
                         let t_cnf = Instant::now();
-                        let mut mid_plus_suffix = Vec::with_capacity(mid.len() + win.suffix.len());
-                        mid_plus_suffix.extend_from_slice(&mid);
-                        mid_plus_suffix.extend_from_slice(&win.suffix);
                         let mut mapped_fail = Vec::with_capacity(raw_fail.len());
                         for x in raw_fail {
                             let px = propagate_fixed_u32(&win.prefix, x);
@@ -2245,11 +2238,11 @@ fn optimize_window_single_suffix(
                             &mapped_fail,
                             &tested_set,
                             cfg.batch_size,
-                            Some(&mid_plus_suffix),
+                            Some(&full[win.prefix.len()..]),
                             cfg.seed.wrapping_add(1000 + b_round as u64 * 37),
                         );
                         if batch.is_empty() {
-                            if let Some(x0) = ver.first_counterexample {
+                            if let Some(x0) = first_failure {
                                 let px = propagate_fixed_u32(&win.prefix, x0);
                                 if tested_set.insert(px) {
                                     encode_window_vector(
@@ -2280,7 +2273,7 @@ fn optimize_window_single_suffix(
                                         tested_set.insert(dual_vector(win.n, px));
                                     }
                                 }
-                                if let Some(ref bs) = op_bitset_dual {
+                                if let Some(bs) = op_bitset_dual {
                                     let dpx = dual_vector(win.n, px);
                                     if bs.contains(dpx)
                                         && !is_sorted_bits(dpx as u64, win.n)
