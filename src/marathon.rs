@@ -159,6 +159,8 @@ pub struct MarathonSummary {
     pub total_knuth_attempts: u64,
     pub total_knuth_hits: u64,
     pub unique_basins_fed: u64,
+    pub basins_swept: u64,
+    pub unique_cells_swept: usize,
     pub map_elites_cells: usize,
     pub map_elites_capacity: usize,
     pub projection_hits: u64,
@@ -904,6 +906,19 @@ impl MapElitesArchive {
         self.consumed.load(Ordering::Relaxed)
     }
 
+    /// Distinct occupied cells fetched since the last archive reset. Replacing
+    /// an elite preserves the cell's sweep count.
+    pub fn unique_cells_swept(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cells
+            .iter()
+            .flatten()
+            .filter(|cell| cell.sweeps > 0)
+            .count()
+    }
+
     pub fn distinct_early_prefixes(&self) -> usize {
         self.inner
             .lock()
@@ -1414,6 +1429,30 @@ pub struct ScheduledWindow {
     pub self_dual: bool,
     pub seed: u64,
     pub priority: u64,
+}
+
+/// Reserve a longer probe for a self-dual three-layer waist with three
+/// layers of suffix. Knuth orbit time can otherwise exclude this window.
+fn neutral_budget_ms(
+    window: &ScheduledWindow,
+    depth: usize,
+    solve_ms: f64,
+    remaining_ms: u64,
+) -> Option<u64> {
+    let WindowGeometry::LayerSlice { start_layer, num_layers } = window.geom else {
+        return None;
+    };
+    if remaining_ms < 350 {
+        return None;
+    }
+    let budget = if window.self_dual && num_layers == 4 && start_layer + 6 == depth {
+        1_200
+    } else if solve_ms <= 500.0 {
+        280
+    } else {
+        return None;
+    };
+    Some(budget.min(remaining_ms - 50))
 }
 
 struct WindowWorkItem {
@@ -2064,6 +2103,7 @@ pub fn run_split_ccd_marathon_with_p5(
         neutral_jumps: 0,
         timeouts: 0,
         queue_depth: shared.queue.dirty_len() as i64,
+        unique_cells_swept: shared.queue.unique_cells_swept() as i64,
         map_elites_cells: shared.queue.occupied_cells() as i64,
         map_elites_capacity: shared.queue.capacity() as i64,
     });
@@ -2401,12 +2441,16 @@ pub fn run_split_ccd_marathon_with_p5(
                 };
                 let eff_knuth_orbit = if has_suffix { knuth_orbit } else { 0 };
 
+                let (initial_seeds, batch_size) = match item.window.geom {
+                    WindowGeometry::LayerSlice { num_layers: 3 | 4, .. } => (0, 0),
+                    _ => (24, 12),
+                };
                 let wcfg = LnsConfig {
                     mode: lns_mode,
                     encoding: WindowEncoding::Layer,
                     max_depth_limit: max_depth,
-                    initial_seeds: 24,
-                    batch_size: 12,
+                    initial_seeds,
+                    batch_size,
                     round_timeout_ms: eff_timeout,
                     portfolio_threads: 1,
                     portfolio_pin: PinMode::Off,
@@ -2429,14 +2473,17 @@ pub fn run_split_ccd_marathon_with_p5(
                     &mut selector,
                 );
 
-                // In CompressDepth mode, follow fast UNSAT windows with a quick warm neutral jump
-                // at the current depth (3L subwindow) so the 4D MAP-Elites archive stays diverse.
+                // A fresh neutral solve uses the current depth, not the compressed depth.
                 let mut neutral_followup = None;
                 if matches!(mode, MarathonMode::CompressDepth { .. })
                     && res.status == LnsStatus::Unsat
-                    && res.telemetry.total_solve_ms <= 500.0
-                    && remaining_ms >= 350
                     && item.epoch == w_shared.epoch.load(Ordering::Acquire)
+                    && let Some(n_budget) = neutral_budget_ms(
+                        &item.window,
+                        item.basin.depth(),
+                        res.telemetry.total_solve_ms,
+                        deadline.saturating_duration_since(Instant::now()).as_millis() as u64,
+                    )
                 {
                     if let WindowGeometry::LayerSlice {
                         start_layer,
@@ -2447,7 +2494,6 @@ pub fn run_split_ccd_marathon_with_p5(
                             start_layer,
                             num_layers: num_layers.saturating_sub(1).max(2),
                         };
-                        let n_budget = 280u64.min(remaining_ms.saturating_sub(50));
                         let ncfg = LnsConfig {
                             mode: LnsMode::NeutralJump,
                             encoding: WindowEncoding::Layer,
@@ -3008,6 +3054,7 @@ pub fn run_split_ccd_marathon_with_p5(
                 neutral_jumps: total_neutral as i64,
                 timeouts: total_timeouts as i64,
                 queue_depth: shared.queue.dirty_len() as i64,
+                unique_cells_swept: shared.queue.unique_cells_swept() as i64,
                 map_elites_cells: shared.queue.occupied_cells() as i64,
                 map_elites_capacity: shared.queue.capacity() as i64,
             });
@@ -3019,7 +3066,7 @@ pub fn run_split_ccd_marathon_with_p5(
             let elapsed = t_start.elapsed().as_secs_f64();
             let st = &states[active_idx];
             println!(
-                "[{:6.1}s] target={} best=L{}D{} (d={:+}) fed={} swept={} cells={}/{} ccd1={:.3}Mst/s sat_win={} unsat={} ({:.1}/m) neut={} orb={}/{} to={} rec={}",
+                "[{:6.1}s] target={} best=L{}D{} (d={:+}) fed={} swept={} unique_cells_swept={} cells={}/{} ccd1={:.3}Mst/s sat_win={} unsat={} ({:.1}/m) neut={} orb={}/{} to={} rec={}",
                 elapsed,
                 st.target.id,
                 st.best.size(),
@@ -3027,6 +3074,7 @@ pub fn run_split_ccd_marathon_with_p5(
                 st.best.size() as isize - st.target.published_size as isize,
                 shared.queue.unique_fed(),
                 shared.queue.basins_consumed(),
+                shared.queue.unique_cells_swept(),
                 shared.queue.occupied_cells(),
                 shared.queue.capacity(),
                 rolling_msteps_per_s,
@@ -3223,6 +3271,7 @@ pub fn run_split_ccd_marathon_with_p5(
         neutral_jumps: total_neutral as i64,
         timeouts: total_timeouts as i64,
         queue_depth: shared.queue.dirty_len() as i64,
+        unique_cells_swept: shared.queue.unique_cells_swept() as i64,
         map_elites_cells: shared.queue.occupied_cells() as i64,
         map_elites_capacity: shared.queue.capacity() as i64,
     });
@@ -3235,19 +3284,21 @@ pub fn run_split_ccd_marathon_with_p5(
             "COMPLETED".to_string()
         },
         detail: format!(
-            "elapsed={elapsed_s:.1}s mode={mode_label} windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/min) timeouts={total_timeouts} neutral={total_neutral} knuth={total_knuth_attempts}/{total_knuth_hits} cells={}/{} fed={} swept={} proj_hits={projection_hits} evolver_moves={total_evolver_moves} records={records_found}",
+            "elapsed={elapsed_s:.1}s mode={mode_label} windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/min) timeouts={total_timeouts} neutral={total_neutral} knuth={total_knuth_attempts}/{total_knuth_hits} cells={}/{} fed={} swept={} unique_cells_swept={} proj_hits={projection_hits} evolver_moves={total_evolver_moves} records={records_found}",
             shared.queue.occupied_cells(),
             shared.queue.capacity(),
             shared.queue.unique_fed(),
-            shared.queue.basins_consumed()
+            shared.queue.basins_consumed(),
+            shared.queue.unique_cells_swept(),
         ),
     });
     try_flush_telemetry(telemetry, true, Some(term_status));
 
     println!(
-        "marathon(split-ccd) DONE: mode={mode_label} elapsed={elapsed_s:.2}s windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/m) timeouts={total_timeouts} improved={total_improved} neutral={total_neutral} knuth_attempts={total_knuth_attempts} knuth_hits={total_knuth_hits} basins_fed={} basins_swept={} map_elites_cells={}/{} early_prefixes={} proj_hits={projection_hits} evolver_moves={total_evolver_moves} ({:.3}Mst/s) records={records_found} stopped_by_a2={stopped_by_a2}",
+        "marathon(split-ccd) DONE: mode={mode_label} elapsed={elapsed_s:.2}s windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/m) timeouts={total_timeouts} improved={total_improved} neutral={total_neutral} knuth_attempts={total_knuth_attempts} knuth_hits={total_knuth_hits} basins_fed={} basins_swept={} unique_cells_swept={} map_elites_cells={}/{} early_prefixes={} proj_hits={projection_hits} evolver_moves={total_evolver_moves} ({:.3}Mst/s) records={records_found} stopped_by_a2={stopped_by_a2}",
         shared.queue.unique_fed(),
         shared.queue.basins_consumed(),
+        shared.queue.unique_cells_swept(),
         shared.queue.occupied_cells(),
         shared.queue.capacity(),
         shared.queue.distinct_early_prefixes(),
@@ -3273,6 +3324,8 @@ pub fn run_split_ccd_marathon_with_p5(
         total_knuth_attempts,
         total_knuth_hits,
         unique_basins_fed: shared.queue.unique_fed(),
+        basins_swept: shared.queue.basins_consumed(),
+        unique_cells_swept: shared.queue.unique_cells_swept(),
         map_elites_cells: shared.queue.occupied_cells(),
         map_elites_capacity: shared.queue.capacity(),
         projection_hits,
@@ -3298,6 +3351,39 @@ mod tests {
         let bad = verify_record_double(&broken);
         assert!(!bad.valid, "expected broken N=6 network to fail double verify");
         assert!(bad.error.is_some());
+    }
+
+    #[test]
+    fn repeated_fetches_do_not_inflate_archive_coverage() {
+        let net = builtin_network(6).unwrap();
+        let archive = MapElitesArchive::new(6);
+        archive.reset_with_seed(&net);
+        for _ in 0..5 {
+            archive.pop_next_basin().unwrap();
+        }
+        assert_eq!(archive.basins_consumed(), 5);
+        assert_eq!(archive.unique_cells_swept(), 1);
+        archive.reset_with_seed(&net);
+        assert_eq!(archive.unique_cells_swept(), 0);
+        assert_eq!(archive.basins_consumed(), 5);
+    }
+
+    #[test]
+    fn mid_late_neutral_probe_survives_slow_orbits_and_respects_deadline() {
+        let mut window = ScheduledWindow {
+            geom: WindowGeometry::LayerSlice { start_layer: 6, num_layers: 4 },
+            self_dual: true,
+            extra_layers: 0,
+            priority: 0,
+            seed: 1,
+        };
+        assert_eq!(neutral_budget_ms(&window, 12, 800.0, 5000), Some(1200));
+        assert_eq!(neutral_budget_ms(&window, 12, 800.0, 550), Some(500));
+        assert_eq!(neutral_budget_ms(&window, 12, 800.0, 200), None);
+        assert_eq!(neutral_budget_ms(&window, 11, 800.0, 5000), None);
+        window.self_dual = false;
+        assert_eq!(neutral_budget_ms(&window, 12, 800.0, 5000), None);
+        assert_eq!(neutral_budget_ms(&window, 12, 200.0, 5000), Some(280));
     }
 
     #[test]

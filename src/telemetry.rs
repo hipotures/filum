@@ -1,7 +1,7 @@
 //! Pure-Rust Visualis v1 live telemetry producer and native A2 (`angeld`) runtime helpers.
 //!
 //! Zero external dependencies, zero networking, zero hot-path overhead:
-//! - Writes immutable `definitions/00000001.json` and atomic `pending/<uuid>.json`
+//! - Writes immutable `definitions/<version>.json` and atomic `pending/<uuid>.json`
 //!   measurements to `--visualis-spool` / `VISUALIS_SPOOL` (clean no-op when unset).
 //! - Uses POSIX `hard_link` + `unlink` (no-replace atomic publication) plus `sync_all`
 //!   on both the file and containing directory.
@@ -197,7 +197,7 @@ pub struct EventRow {
     pub detail: String,
 }
 
-/// Definition schema template published as immutable `definitions/00000001.json`.
+/// Definition schema template published as immutable `definitions/<version>.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DefinitionKind {
     #[default]
@@ -205,7 +205,16 @@ pub enum DefinitionKind {
     Marathon,
 }
 
-/// A single observation appended to `progress` in marathon mode.
+impl DefinitionKind {
+    fn version(self) -> u32 {
+        match self {
+            Self::Standard => 1,
+            Self::Marathon => 5,
+        }
+    }
+}
+
+/// A single marathon progress sample.
 #[derive(Clone, Debug)]
 pub struct MarathonProgressPoint {
     pub time: String,
@@ -223,6 +232,7 @@ pub struct MarathonProgressPoint {
     pub neutral_jumps: i64,
     pub timeouts: i64,
     pub queue_depth: i64,
+    pub unique_cells_swept: i64,
     pub map_elites_cells: i64,
     pub map_elites_capacity: i64,
 }
@@ -409,7 +419,7 @@ impl VisualisPublisher {
     }
 
     /// Registers `.a2/mv-experiment` (when `A2_RUN_ID` is set) and atomically publishes
-    /// immutable `definitions/00000001.json` (reusing if already identical on resume).
+    /// immutable `definitions/<version>.json` (reusing if already identical on resume).
     pub fn init(
         &mut self,
         title: &str,
@@ -441,7 +451,7 @@ impl VisualisPublisher {
                 self.run_budget_secs,
                 Some(cadence_s),
             )?,
-            DefinitionKind::Marathon => build_marathon_definition_v1(
+            DefinitionKind::Marathon => build_marathon_definition(
                 &self.experiment_id,
                 title,
                 description,
@@ -454,13 +464,13 @@ impl VisualisPublisher {
             return Err(format!("definition exceeds 1 MiB limit ({} bytes)", def_json.len()));
         }
 
-        let def_path = def_dir.join("00000001.json");
+        let def_path = def_dir.join(format!("{:08}.json", self.def_kind.version()));
         if def_path.exists() {
             let existing = fs::read_to_string(&def_path)
                 .map_err(|e| format!("failed to read existing definition {}: {e}", def_path.display()))?;
             if existing != def_json {
                 return Err(format!(
-                    "existing definition {} differs from generated v1 definition (bump version instead of overwriting)",
+                    "existing definition {} differs from generated definition (bump version instead of overwriting)",
                     def_path.display()
                 ));
             }
@@ -1211,7 +1221,7 @@ fn build_definition_v1(
     ))
 }
 
-fn build_marathon_definition_v1(
+fn build_marathon_definition(
     experiment_id: &str,
     title: &str,
     description: &str,
@@ -1226,7 +1236,7 @@ fn build_marathon_definition_v1(
         r#"{{
   "protocol_version": 1,
   "experiment_id": {exp_id},
-  "version": 1,
+  "version": {version},
   "title": {title},
   "description": {desc},
 {session_json}{run_json}  "datasets": [
@@ -1271,6 +1281,14 @@ fn build_marathon_definition_v1(
         {{"id": "queue_depth", "type": "integer", "label": "Archive queue depth", "unit": "nets", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
         {{"id": "map_elites_cells", "type": "integer", "label": "MAP-Elites cells", "unit": "cells", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
         {{"id": "map_elites_capacity", "type": "integer", "label": "MAP-Elites capacity", "unit": "cells", "domain": "discrete", "min": 1, "max": null, "quantization": 1}}
+      ]
+    }},
+    {{
+      "id": "cell_coverage",
+      "mode": "append",
+      "dimensions": [
+        {{"id": "time", "type": "time", "label": "UTC time", "domain": "temporal"}},
+        {{"id": "unique_cells_swept", "type": "integer", "label": "Distinct cells swept since reset", "unit": "cells", "domain": "discrete", "min": 0, "max": null, "quantization": 1}}
       ]
     }},
     {{
@@ -1400,6 +1418,14 @@ fn build_marathon_definition_v1(
       "reduce": "last"
     }},
     {{
+      "id": "kpi_unique_cells_swept",
+      "title": "Distinct cells swept since reset",
+      "kind": "kpi",
+      "datasets": ["cell_coverage"],
+      "field": "unique_cells_swept",
+      "reduce": "last"
+    }},
+    {{
       "id": "kpi_map_elites_cells",
       "title": "MAP-Elites cells",
       "kind": "kpi",
@@ -1476,7 +1502,7 @@ fn build_marathon_definition_v1(
       "id": "basins_chart",
       "title": "Basins Fed vs Swept, Queue Depth & MAP-Elites Coverage",
       "kind": "chart",
-      "datasets": ["progress"],
+      "datasets": ["progress", "cell_coverage"],
       "option": {{
         "xAxis": {{"type": "time", "name": "UTC"}},
         "yAxis": [
@@ -1505,6 +1531,15 @@ fn build_marathon_definition_v1(
             "yAxisIndex": 1,
             "showSymbol": false,
             "encode": {{"x": "time", "y": "queue_depth", "tooltip": ["windows_attempted"]}}
+          }},
+          {{
+            "name": "Distinct cells swept",
+            "type": "line",
+            "datasetIndex": 1,
+            "step": "end",
+            "yAxisIndex": 1,
+            "showSymbol": false,
+            "encode": {{"x": "time", "y": "unique_cells_swept"}}
           }},
           {{
             "name": "MAP-Elites cells",
@@ -1593,7 +1628,7 @@ fn build_marathon_definition_v1(
         {{
           "title": "Consumption, Archive & Wall Clock",
           "columns": 3,
-          "widgets": ["kpi_basins_consumed", "kpi_map_elites_cells", "kpi_elapsed_s"]
+          "widgets": ["kpi_basins_consumed", "kpi_unique_cells_swept", "kpi_map_elites_cells", "kpi_elapsed_s"]
         }},
         {{
           "title": "Scoreboard",
@@ -1635,6 +1670,7 @@ fn build_marathon_definition_v1(
   ]
 }}
 "#,
+        version = DefinitionKind::Marathon.version(),
         exp_id = json_escape(experiment_id),
         title = json_escape(title),
         desc = json_escape(description),
@@ -1698,7 +1734,13 @@ fn build_measurement_json(
 
     if def_kind == DefinitionKind::Marathon && !payload.marathon_progress.is_empty() {
         let mut items = Vec::with_capacity(payload.marathon_progress.len());
+        let mut coverage = Vec::with_capacity(payload.marathon_progress.len());
         for p in &payload.marathon_progress {
+            coverage.push(format!(
+                "{{\"time\":{},\"unique_cells_swept\":{}}}",
+                json_escape(&p.time),
+                p.unique_cells_swept
+            ));
             items.push(format!(
                 "{{\"time\":{},\"elapsed_s\":{},\"best_size\":{},\"best_depth\":{},\"delta_size\":{},\"unique_basins_fed\":{},\"basins_consumed\":{},\"ccd1_msteps_per_sec\":{},\"ccd0_unsat_per_min\":{},\"windows_attempted\":{},\"unsat_count\":{},\"sat_improved\":{},\"neutral_jumps\":{},\"timeouts\":{},\"queue_depth\":{},\"map_elites_cells\":{},\"map_elites_capacity\":{}}}",
                 json_escape(&p.time),
@@ -1720,6 +1762,7 @@ fn build_measurement_json(
                 p.map_elites_capacity
             ));
         }
+        ds_parts.push(format!("\"cell_coverage\":[{}]", coverage.join(",")));
         ds_parts.push(format!("\"progress\":[{}]", items.join(",")));
     }
 
@@ -1821,9 +1864,10 @@ fn build_measurement_json(
     };
 
     format!(
-        "{{\"protocol_version\":1,\"experiment_id\":{},\"measurement_id\":{},\"definition_version\":1,\"observed_at\":{},{} \"datasets\":{{{}}}}}\n",
+        "{{\"protocol_version\":1,\"experiment_id\":{},\"measurement_id\":{},\"definition_version\":{},\"observed_at\":{},{} \"datasets\":{{{}}}}}\n",
         json_escape(experiment_id),
         json_escape(measurement_id),
+        def_kind.version(),
         json_escape(observed_at),
         status_field,
         ds_parts.join(",")
@@ -1949,7 +1993,7 @@ mod tests {
         .unwrap();
         pub_v.set_run_budget(300.0);
         pub_v.init("mar test", "test", None, None).unwrap();
-        let def_txt = fs::read_to_string(dir.join("filum-mar-test/definitions/00000001.json")).unwrap();
+        let def_txt = fs::read_to_string(dir.join("filum-mar-test/definitions/00000005.json")).unwrap();
         assert!(def_txt.contains("\"budget_s\": 300.0"));
         assert!(def_txt.contains("\"cadence_s\": 3.0"));
         let now = now_utc_rfc3339();
@@ -1969,6 +2013,7 @@ mod tests {
             neutral_jumps: 0,
             timeouts: 2,
             queue_depth: 5,
+            unique_cells_swept: 1,
             map_elites_cells: 12,
             map_elites_capacity: 96,
         });
@@ -1997,6 +2042,7 @@ mod tests {
             .expect("terminal flush should write file");
         let content = fs::read_to_string(&p).unwrap();
         assert!(content.contains("\"unique_basins_fed\":7"));
+        assert!(content.contains("\"unique_cells_swept\":1"));
         assert!(content.contains("\"map_elites_cells\":12"));
         assert!(content.contains("\"map_elites_capacity\":96"));
         assert!(content.contains("\"self_dual\":\"self-dual\""));

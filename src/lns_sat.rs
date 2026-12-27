@@ -103,9 +103,9 @@ pub struct LnsConfig {
     pub max_depth_limit: Option<usize>,
     /// Number of extra idle/neighbor wires (outside `M`'s touched wires) to allow in `M'`.
     pub allow_extra_wires: usize,
-    /// Initial curated failing seed vectors drawn from `O(P)` where `P o S` fails.
+    /// Initial failing vectors from `O(P)`. Zero selects the window default.
     pub initial_seeds: usize,
-    /// Maximum diverse counterexamples injected per CEGAR round.
+    /// Maximum diverse counterexamples per round. Zero selects the window default.
     pub batch_size: usize,
     pub max_cegar_rounds: usize,
     /// Per-round 1T incremental timeout before escalating to `PortfolioSolver`.
@@ -145,8 +145,8 @@ impl Default for LnsConfig {
             encoding: WindowEncoding::Auto,
             max_depth_limit: None,
             allow_extra_wires: 0,
-            initial_seeds: 48,
-            batch_size: 24,
+            initial_seeds: 0,
+            batch_size: 0,
             max_cegar_rounds: 40,
             round_timeout_ms: 8_000,
             portfolio_threads: 16,
@@ -164,6 +164,26 @@ impl Default for LnsConfig {
             warm_neutral_budget_ms: 300,
             knuth_orbit_budget: 0,
         }
+    }
+}
+
+impl LnsConfig {
+    /// Classify by the input window plus any extension. A 4L -> 3L depth
+    /// attempt still starts from a four-layer window.
+    pub fn cegar_sizes(&self, geom: &WindowGeometry, extra_layers: usize) -> (usize, usize) {
+        let layers = match geom {
+            WindowGeometry::LayerSlice { num_layers, .. } => num_layers.saturating_add(extra_layers),
+            _ => 0,
+        };
+        let (seeds, batch) = match layers {
+            3 => (16, 24),
+            4 => (32, 16),
+            _ => (48, 24),
+        };
+        (
+            if self.initial_seeds == 0 { seeds } else { self.initial_seeds },
+            if self.batch_size == 0 { batch } else { self.batch_size },
+        )
     }
 }
 
@@ -1860,11 +1880,12 @@ fn optimize_window_single_suffix(
     } else {
         &op_unsorted
     };
+    let (seed_count, batch_size) = cfg.cegar_sizes(geom, extra_layers);
     let initial_seeds = select_diverse_vectors(
         win.n,
         seed_pool,
         &tested_set,
-        cfg.initial_seeds,
+        seed_count,
         Some(&fixed_mid_and_suffix),
         cfg.seed,
     );
@@ -1996,7 +2017,7 @@ fn optimize_window_single_suffix(
                 full.extend_from_slice(&win.suffix);
 
                 // A passing candidate must sort all 2^N inputs.
-                let sample_cap = (cfg.batch_size * 8).max(128);
+                let sample_cap = (batch_size * 8).max(128);
                 let (first_failure, raw_fail) =
                     verify_and_sample_failures(win.n, &full, sample_cap);
                 if first_failure.is_none() {
@@ -2094,7 +2115,7 @@ fn optimize_window_single_suffix(
                     win.n,
                     &mapped_fail,
                     &tested_set,
-                    cfg.batch_size,
+                    batch_size,
                     Some(&full[win.prefix.len()..]),
                     cfg.seed.wrapping_add(round as u64 * 31),
                 );
@@ -2192,7 +2213,7 @@ fn optimize_window_single_suffix(
                         full.extend_from_slice(&mid);
                         full.extend_from_slice(&win.suffix);
 
-                        let sample_cap = (cfg.batch_size * 4).max(64);
+                        let sample_cap = (batch_size * 4).max(64);
                         let (first_failure, raw_fail) =
                             verify_and_sample_failures(win.n, &full, sample_cap);
                         if first_failure.is_none() {
@@ -2237,7 +2258,7 @@ fn optimize_window_single_suffix(
                             win.n,
                             &mapped_fail,
                             &tested_set,
-                            cfg.batch_size,
+                            batch_size,
                             Some(&full[win.prefix.len()..]),
                             cfg.seed.wrapping_add(1000 + b_round as u64 * 37),
                         );

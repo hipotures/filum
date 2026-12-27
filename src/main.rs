@@ -1035,10 +1035,10 @@ fn cmd_lns(args: &[String]) {
         .unwrap_or(120_000);
     let initial_seeds = parse_flag_value(args, "--seeds")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(48);
+        .unwrap_or(0);
     let batch_size = parse_flag_value(args, "--batch")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(24);
+        .unwrap_or(0);
     let seed = parse_flag_value(args, "--rng-seed")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0x5A71_1450_BEEF_CAFE);

@@ -1066,3 +1066,14 @@ fn p5b_late_cones_soundness_and_fixed_crossings_preserved() {
         );
     }
 }
+#[test]
+fn cegar_defaults_follow_extended_span_and_preserve_explicit_settings() {
+    let geom = WindowGeometry::LayerSlice { start_layer: 4, num_layers: 3 };
+    let mut cfg = LnsConfig::default();
+    assert_eq!(cfg.cegar_sizes(&geom, 0), (16, 24));
+    assert_eq!(cfg.cegar_sizes(&geom, 1), (32, 16));
+    cfg.initial_seeds = 12;
+    assert_eq!(cfg.cegar_sizes(&geom, 1), (12, 16));
+    cfg.batch_size = 8;
+    assert_eq!(cfg.cegar_sizes(&geom, 0), (12, 8));
+}
