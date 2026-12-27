@@ -1,4 +1,4 @@
-# Visualis / Sortnet Wave 2 Results
+# Filum Wave 2 Results
 
 **Baseline:** `master` @ `0d20b23` (`51/51` tests, `0` warnings)  
 **Final:** `master` @ `597ab8c` (`61/61` tests, `0` warnings, before this docs commit)  

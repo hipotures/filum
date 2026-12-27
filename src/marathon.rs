@@ -1082,7 +1082,7 @@ pub fn format_proof_summary(
     kind_label: &str,
 ) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# sortnet {kind_label} — {target_id}\n"));
+    out.push_str(&format!("# filum {kind_label} — {target_id}\n"));
     out.push_str(&format!("timestamp_utc: {}\n", now_utc_rfc3339()));
     out.push_str(&format!("target: {target_id}\n"));
     out.push_str(&format!("n: {}\n", net.n));
@@ -1145,9 +1145,9 @@ pub fn write_marathon_checkpoint(
         target.id, best.n, best.size(), best.depth()
     ));
     tagged.source = Some(if is_record {
-        "sortnet split-ccd marathon (SWAR+scalar 2^N verified record)".to_string()
+        "filum split-ccd marathon (SWAR+scalar 2^N verified record)".to_string()
     } else {
-        "sortnet split-ccd marathon (SWAR+scalar 2^N verified checkpoint)".to_string()
+        "filum split-ccd marathon (SWAR+scalar 2^N verified checkpoint)".to_string()
     });
 
     let label = if is_record { "RECORD" } else { "CHECKPOINT" };
@@ -3349,7 +3349,7 @@ mod tests {
 
     #[test]
     fn test_checkpoint_refuses_unverified_and_writes_verified() {
-        let dir = std::env::temp_dir().join(format!("sortnet_mar_ckpt_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filum_mar_ckpt_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let n6 = builtin_network(6).unwrap();
         let target = MarathonTarget {

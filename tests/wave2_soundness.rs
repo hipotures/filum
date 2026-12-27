@@ -17,28 +17,28 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
-use sortnet::baselines::{builtin_network, load_known_best_json};
-use sortnet::cegar_select::CegarSelector;
-use sortnet::lns_sat::{
+use filum::baselines::{builtin_network, load_known_best_json};
+use filum::cegar_select::CegarSelector;
+use filum::lns_sat::{
     LateConeConfig, LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry,
     count_wire_subset_crossings, generate_late_wire_cones, optimize_window_with_options,
     optimize_window_with_selector, optimize_window_with_suffix_override,
 };
-use sortnet::marathon::{
+use filum::marathon::{
     MapElitesArchive, MarathonConfig, MarathonMode, MarathonP5Options, MarathonTarget,
     SelfDualPolicy, build_marathon_windows_for_mode, build_marathon_windows_full,
     check_single_wire_projections, compute_map_elites_descriptor, is_marathon_improvement,
     map_elites_capacity_for_n, run_split_ccd_marathon, should_run_n20_projection_watch,
     verify_record_double,
 };
-use sortnet::network::{
+use filum::network::{
     Comparator, Network, apply_comparators_u32, apply_perm_u32, canonicalize_suffix_slice,
     compute_depth, compute_layers, enumerate_suffix_orbit, is_identity_perm,
     push_perm_through_suffix,
 };
-use sortnet::sat_common::is_slice_self_dual;
-use sortnet::telemetry::{A2Runtime, VisualisPublisher};
-use sortnet::verifier::{verify_exhaustive_scalar, verify_exhaustive_swar};
+use filum::sat_common::is_slice_self_dual;
+use filum::telemetry::{A2Runtime, VisualisPublisher};
+use filum::verifier::{verify_exhaustive_scalar, verify_exhaustive_swar};
 
 fn assert_double_valid(net: &Network, label: &str) {
     let swar = verify_exhaustive_swar(net);
@@ -69,7 +69,7 @@ fn load_baseline(id: &str) -> Network {
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "sortnet_wave2_{tag}_{}_{}",
+        "filum_wave2_{tag}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

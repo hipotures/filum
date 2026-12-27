@@ -1,15 +1,15 @@
 [package]
-name = "sortnet"
+name = "filum"
 version = "0.1.0"
 edition = "2024"
 description = "Pure-Rust sorting network research engine powered by nodus"
 
 [lib]
-name = "sortnet"
+name = "filum"
 path = "src/lib.rs"
 
 [[bin]]
-name = "sortnet"
+name = "filum"
 path = "src/main.rs"
 
 [dependencies]

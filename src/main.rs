@@ -1,4 +1,4 @@
-//! Seeded, resumable CLI for the `sortnet` sorting network research engine.
+//! Seeded, resumable CLI for the `filum` sorting network research engine.
 //!
 //! Subcommands:
 //! - `verify <file> [--scalar] [--threads T]`
@@ -9,32 +9,32 @@
 //! - `calibrate [--certify-dir DIR]`
 //! - `visualis-smoke --spool <DIR>`
 
-use sortnet::baselines::{find_baseline, load_baselines_dir, load_network_file};
-use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
-use sortnet::evolver::{
+use filum::baselines::{find_baseline, load_baselines_dir, load_network_file};
+use filum::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
+use filum::evolver::{
     EvolverConfig, NetworkSink, run_evolver, sorter_hunter_walk, sorter_hunter_walk_with_control,
 };
-use sortnet::lns_sat::{
+use filum::lns_sat::{
     LnsBatchConfig, LnsConfig, LnsMode, LnsStatus, LnsWorkItem, WindowEncoding, WindowGeometry,
     estimate_window_difficulty, generate_comparator_windows, generate_layer_windows,
     generate_wire_subset_windows, run_lns_batch, sweep_windows,
 };
-use sortnet::marathon::{
+use filum::marathon::{
     MarathonConfig, MarathonMode, MarathonP5Options, MarathonTarget, SelfDualPolicy,
     run_split_ccd_marathon_with_p5,
 };
-use sortnet::network::Network;
-use sortnet::topology::{CpuTopology, SchedMode, ScopedAffinity, parse_cpu_list};
+use filum::network::Network;
+use filum::topology::{CpuTopology, SchedMode, ScopedAffinity, parse_cpu_list};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use sortnet::telemetry::{
+use filum::telemetry::{
     A2_EXIT_STOPPED, A2Control, A2Runtime, ConfigRow, EventRow, EvolverSample,
     MeasurementPayload, MeasurementStatus, ProgressPoint, SatWindowSample, ScoreboardRow,
     SessionMeta, VisualisConfig, VisualisPublisher, make_experiment_id, now_utc_rfc3339,
     write_checkpoint_atomic,
 };
-use sortnet::verifier::{
+use filum::verifier::{
     verify_exhaustive_scalar, verify_exhaustive_swar, verify_exhaustive_swar_parallel,
 };
 use std::env;
@@ -45,12 +45,12 @@ use std::time::Instant;
 
 fn usage_text() -> &'static str {
     "Usage:
-  sortnet verify <network-file> [--scalar] [--threads T]
-  sortnet audit-baselines [--dir baselines] [--scalar] [--threads T]
-  sortnet evolve --n <N> --size <S> [--max-depth D] [--seed-file PATH] [--mode sa|hunter]
+  filum verify <network-file> [--scalar] [--threads T]
+  filum audit-baselines [--dir baselines] [--scalar] [--threads T]
+  filum evolve --n <N> --size <S> [--max-depth D] [--seed-file PATH] [--mode sa|hunter]
                  [--threads T] [--secs SEC] [--rng-seed U64] [--pool-max K]
                  [--perturb K] [--keep-prefix K] [--escape-slack K] [--stop-first] [--out PATH]
-  sortnet lns (--in <network-file> | --target <ID> | --targets <CSV>)
+  filum lns (--in <network-file> | --target <ID> | --targets <CSV>)
               [--geom slice|layers|wires] [--len K] [--stride S]
               [--band-wires M] [--layer-span L] [--start-layer L]
               [--mode reduce|neutral|depth] [--drop K] [--delta I]
@@ -66,13 +66,13 @@ fn usage_text() -> &'static str {
               [--ccd0-workers K] [--ccd1-workers K] [--title STR]
               [--visualis-spool DIR] [--experiment-id ID] [--session-dir DIR]
               [--no-lpt] [--no-escalate] [--out PATH]
-  sortnet cegar --n <N> --depth <D> [--max-size S] [--prefix none|first|green]
+  filum cegar --n <N> --depth <D> [--max-size S] [--prefix none|first|green]
                 [--dual-sym] [--no-endgame] [--threads T] [--round-ms MS]
                 [--portfolio-ms MS] [--total-ms MS] [--seeds K] [--batch K]
                 [--certify-dir DIR] [--rng-seed U64] [--out PATH]
-  sortnet calibrate [--certify-dir DIR]
-  sortnet topo
-  sortnet visualis-smoke --spool <DIR> [--experiment-id ID]"
+  filum calibrate [--certify-dir DIR]
+  filum topo
+  filum visualis-smoke --spool <DIR> [--experiment-id ID]"
 }
 
 fn usage() -> ! {
@@ -95,7 +95,7 @@ fn init_marathon_telemetry(
         parse_flag_value(args, "--experiment-id").unwrap_or_else(|| make_experiment_id(prefix));
     let session = a2.session.as_ref().map(|sid| SessionMeta {
         id: sid.clone(),
-        title: "sortnet split-ccd marathon".to_string(),
+        title: "filum split-ccd marathon".to_string(),
         group_id: prefix.to_string(),
         group_title: title.to_string(),
         planned_trials: None,
@@ -136,7 +136,7 @@ fn init_telemetry(
         .unwrap_or_else(|| make_experiment_id(prefix));
     let session = a2.session.as_ref().map(|sid| SessionMeta {
         id: sid.clone(),
-        title: "sortnet research campaign".to_string(),
+        title: "filum research campaign".to_string(),
         group_id: prefix.to_string(),
         group_title: title.to_string(),
         planned_trials: None,
@@ -189,7 +189,7 @@ fn cmd_visualis_smoke(args: &[String]) {
     let a2 = A2Runtime::from_env(None, Some(spool.clone()));
     let session = a2.session.as_ref().map(|sid| SessionMeta {
         id: sid.clone(),
-        title: "sortnet visualis smoke".to_string(),
+        title: "filum visualis smoke".to_string(),
         group_id: "smoke".to_string(),
         group_title: "Preflight validation".to_string(),
         planned_trials: Some(1),
@@ -198,7 +198,7 @@ fn cmd_visualis_smoke(args: &[String]) {
         VisualisConfig {
             spool_root: Some(spool),
             experiment_id: exp_id,
-            title: "sortnet Visualis smoke check".to_string(),
+            title: "filum Visualis smoke check".to_string(),
             description: "Synthetic preflight telemetry fixture for protocol validation.".to_string(),
             session: session.clone(),
             cadence_secs: 30.0,
@@ -211,7 +211,7 @@ fn cmd_visualis_smoke(args: &[String]) {
     });
     pub_v
         .init(
-            "sortnet Visualis smoke check",
+            "filum Visualis smoke check",
             "Synthetic preflight telemetry fixture for protocol validation.",
             session.as_ref(),
             Some(&a2),
@@ -590,7 +590,7 @@ fn cmd_evolve(args: &[String]) {
     let (a2, mut telemetry) = init_telemetry(
         args,
         "evolve",
-        &format!("sortnet evolve N={n} target={size}"),
+        &format!("filum evolve N={n} target={size}"),
         "Pure-Rust evolutionary / SorterHunter sorting network search",
     );
     check_a2_or_exit(&a2, &mut telemetry, "evolve");
@@ -867,8 +867,8 @@ fn cmd_lns(args: &[String]) {
         let prefix = format!("marathon-{label}");
         let auto_title = {
             let topo = CpuTopology::detect();
-            let quota = sortnet::marathon::detect_cgroup_cpu_quota();
-            let (c0, c1, _) = sortnet::marathon::resolve_split_ccd_cpus(
+            let quota = filum::marathon::detect_cgroup_cpu_quota();
+            let (c0, c1, _) = filum::marathon::resolve_split_ccd_cpus(
                 &topo,
                 &ccd0_cpus,
                 &ccd1_cpus,
@@ -1102,7 +1102,7 @@ fn cmd_lns(args: &[String]) {
     };
 
     let lns_title = parse_flag_value(args, "--title")
-        .unwrap_or_else(|| format!("sortnet lns N={} {geom_name}/{mode_name}", net.n));
+        .unwrap_or_else(|| format!("filum lns N={} {geom_name}/{mode_name}", net.n));
     let (a2, mut telemetry) = init_telemetry(
         args,
         "lns",
@@ -1308,7 +1308,7 @@ fn cmd_lns(args: &[String]) {
         }
     }
     if let Some(ref best) = maybe_net {
-        let rep = sortnet::marathon::verify_record_double(best);
+        let rep = filum::marathon::verify_record_double(best);
         assert!(
             rep.valid,
             "internal error: lns returned invalid network ({:?})",
@@ -1433,7 +1433,7 @@ fn cmd_cegar(args: &[String]) {
     let (a2, mut telemetry) = init_telemetry(
         args,
         "cegar",
-        &format!("sortnet cegar N={n} d={depth}"),
+        &format!("filum cegar N={n} d={depth}"),
         "Pure-Rust prefix-guided CEGAR synthesis powered by nodus",
     );
     check_a2_or_exit(&a2, &mut telemetry, "cegar");
@@ -1497,7 +1497,7 @@ fn cmd_cegar(args: &[String]) {
 fn cmd_calibrate(args: &[String]) {
     let certify_dir = parse_flag_value(args, "--certify-dir")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("sortnet_calibrate"));
+        .unwrap_or_else(|| std::env::temp_dir().join("filum_calibrate"));
     let _ = fs::create_dir_all(&certify_dir);
 
     let mut cfg_sat = CegarConfig::new(6, 5);

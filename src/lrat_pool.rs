@@ -306,7 +306,7 @@ mod tests {
             return;
         }
         // Trivial UNSAT clauses: (x0) & (!x0), submitted as 4 concurrent jobs.
-        let dir = std::env::temp_dir().join("sortnet_lrat_pool_test");
+        let dir = std::env::temp_dir().join("filum_lrat_pool_test");
         let x0 = Lit::pos(0);
         let jobs: Vec<LratJob> = (0..4)
             .map(|i| LratJob {

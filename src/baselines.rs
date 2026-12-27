@@ -291,7 +291,7 @@ mod tests {
                 }
             ]
         }"#;
-        let tmp = std::env::temp_dir().join("sortnet_test_known_best.json");
+        let tmp = std::env::temp_dir().join("filum_test_known_best.json");
         fs::write(&tmp, sample).unwrap();
         let entries = load_known_best_json(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);

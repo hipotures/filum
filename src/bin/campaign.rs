@@ -1,5 +1,5 @@
 //! Pure-Rust campaign orchestrator, throughput benchmarker, telemetry logger,
-//! and independent scalar auditor for the `sortnet` research campaign.
+//! and independent scalar auditor for the `filum` research campaign.
 //!
 //! Subcommands:
 //!   campaign bench
@@ -20,24 +20,24 @@ use std::process;
 use std::time::Instant;
 
 use nodus::PinMode;
-use sortnet::baselines::{BaselineEntry, load_known_best_json, load_network_file};
-use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
-use sortnet::evolver::{EvolverConfig, early_layer_ruin_recreate, sorter_hunter_walk};
-use sortnet::lns_sat::{
+use filum::baselines::{BaselineEntry, load_known_best_json, load_network_file};
+use filum::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
+use filum::evolver::{EvolverConfig, early_layer_ruin_recreate, sorter_hunter_walk};
+use filum::lns_sat::{
     LnsBatchConfig, LnsConfig, LnsMode, LnsResult, LnsStatus, LnsWorkItem, WindowEncoding,
     WindowGeometry, estimate_window_difficulty, generate_comparator_windows,
     generate_layer_windows, generate_wire_subset_windows, optimize_window,
     optimize_window_with_extra_layers, optimize_window_with_options, run_lns_batch,
 };
-use sortnet::network::{Comparator, Network, compute_depth};
-use sortnet::topology::{CpuTopology, SchedMode, ScopedAffinity};
-use sortnet::telemetry::{
+use filum::network::{Comparator, Network, compute_depth};
+use filum::topology::{CpuTopology, SchedMode, ScopedAffinity};
+use filum::telemetry::{
     A2Control, A2Runtime, A2_EXIT_STOPPED, ConfigRow, DEFAULT_PUBLISH_CADENCE_SECS, EventRow,
     EvolverSample, MeasurementPayload, MeasurementStatus, ProgressPoint, SatWindowSample,
     ScoreboardRow, SessionMeta, VisualisConfig, VisualisPublisher, make_experiment_id,
     now_utc_rfc3339, write_checkpoint_atomic,
 };
-use sortnet::verifier::{
+use filum::verifier::{
     verify_exhaustive_scalar, verify_exhaustive_swar, verify_exhaustive_swar_parallel,
 };
 
@@ -1369,7 +1369,7 @@ fn cmd_wave3(args: &[String]) {
     let spool_override = parse_flag_value(args, "--visualis-spool").map(PathBuf::from);
     let session_dir = parse_flag_value(args, "--session-dir").map(PathBuf::from);
     let exp_id = parse_flag_value(args, "--experiment-id")
-        .unwrap_or_else(|| make_experiment_id("sortnet-wave3"));
+        .unwrap_or_else(|| make_experiment_id("filum-wave3"));
     let cadence_secs = parse_flag_value(args, "--cadence-secs")
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(DEFAULT_PUBLISH_CADENCE_SECS);
@@ -1380,8 +1380,8 @@ fn cmd_wave3(args: &[String]) {
     let a2 = A2Runtime::from_env(session_dir, spool_override.clone());
     let session_meta = a2.session.as_ref().map(|sid| SessionMeta {
         id: sid.clone(),
-        title: "sortnet Wave 3 Research Campaign".to_string(),
-        group_id: "sortnet-wave3".to_string(),
+        title: "filum Wave 3 Research Campaign".to_string(),
+        group_id: "filum-wave3".to_string(),
         group_title: "Sorting Network Research (Tier A)".to_string(),
         planned_trials: None,
     });
@@ -1389,7 +1389,7 @@ fn cmd_wave3(args: &[String]) {
         VisualisConfig {
             spool_root: spool_override,
             experiment_id: exp_id.clone(),
-            title: format!("sortnet Wave 3 ({targets_str})"),
+            title: format!("filum Wave 3 ({targets_str})"),
             description: "Pure-Rust self-dual SAT-LNS + Knuth projections + ruin-and-recreate campaign powered by nodus".to_string(),
             session: session_meta.clone(),
             cadence_secs,
@@ -1401,7 +1401,7 @@ fn cmd_wave3(args: &[String]) {
         VisualisPublisher::disabled(&exp_id)
     });
     if publisher.is_enabled() {
-        let title = format!("sortnet Wave 3 ({targets_str})");
+        let title = format!("filum Wave 3 ({targets_str})");
         let desc = "Pure-Rust self-dual SAT-LNS + Knuth projections + ruin-and-recreate campaign powered by nodus";
         if let Err(e) = publisher.init(&title, desc, session_meta.as_ref(), Some(&a2)) {
             eprintln!("[telemetry] init failed (continuing without Visualis): {e}");
@@ -2101,15 +2101,15 @@ fn cmd_stage3_full(args: &[String]) {
         .unwrap_or_else(|| PathBuf::from("results/lrat_proofs"));
     let spool_override = parse_flag_value(args, "--visualis-spool").map(PathBuf::from);
     let exp_id = parse_flag_value(args, "--experiment-id")
-        .unwrap_or_else(|| make_experiment_id("sortnet-stage3-tier-bc"));
+        .unwrap_or_else(|| make_experiment_id("filum-stage3-tier-bc"));
     let csv_path = PathBuf::from("results/telemetry_stage3_full.csv");
     let t_all = Instant::now();
 
     let a2 = A2Runtime::from_env(None, spool_override.clone());
     let session_meta = a2.session.as_ref().map(|sid| SessionMeta {
         id: sid.clone(),
-        title: "sortnet Stage 3 (Tier B + LRAT + Tier C)".to_string(),
-        group_id: "sortnet-stage3".to_string(),
+        title: "filum Stage 3 (Tier B + LRAT + Tier C)".to_string(),
+        group_id: "filum-stage3".to_string(),
         group_title: "Sorting Network Research (Tier B/C)".to_string(),
         planned_trials: None,
     });
@@ -2117,7 +2117,7 @@ fn cmd_stage3_full(args: &[String]) {
         VisualisConfig {
             spool_root: spool_override,
             experiment_id: exp_id.clone(),
-            title: "sortnet Stage 3: Tier B Projections, LRAT Theorems & Tier C N=18 d10".into(),
+            title: "filum Stage 3: Tier B Projections, LRAT Theorems & Tier C N=18 d10".into(),
             description: "Fresh project_wire record-tie basins, self-dual SAT-LNS, LRAT-certified UNSAT prefix theorems, and N=18 d10 probes".into(),
             session: session_meta.clone(),
             cadence_secs: 20.0,
@@ -2127,7 +2127,7 @@ fn cmd_stage3_full(args: &[String]) {
     .unwrap_or_else(|_| VisualisPublisher::disabled(&exp_id));
     if publisher.is_enabled() {
         let _ = publisher.init(
-            "sortnet Stage 3: Tier B Projections, LRAT Theorems & Tier C N=18 d10",
+            "filum Stage 3: Tier B Projections, LRAT Theorems & Tier C N=18 d10",
             "Fresh project_wire record-tie basins, self-dual SAT-LNS, LRAT-certified UNSAT prefix theorems, and N=18 d10 probes",
             session_meta.as_ref(),
             Some(&a2),

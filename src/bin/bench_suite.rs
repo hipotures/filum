@@ -1,4 +1,4 @@
-//! Deterministic benchmark & soundness gate suite for `sortnet` (`S1`, `S2`, `S3`).
+//! Deterministic benchmark & soundness gate suite for `filum` (`S1`, `S2`, `S3`).
 //!
 //! Strictly built from `baselines/known_best.json` (zero `results/` dependencies).
 //! Includes a built-in 100 ms Linux `/proc/stat` per-CPU sampler reporting
@@ -20,16 +20,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nodus::PinMode;
-use sortnet::baselines::{BaselineEntry, load_baselines_dir};
-use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
-use sortnet::evolver::{EvolverConfig, early_layer_ruin_recreate, sorter_hunter_walk};
-use sortnet::lns_sat::{
+use filum::baselines::{BaselineEntry, load_baselines_dir};
+use filum::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
+use filum::evolver::{EvolverConfig, early_layer_ruin_recreate, sorter_hunter_walk};
+use filum::lns_sat::{
     LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry, estimate_window_difficulty,
     optimize_window_with_options,
 };
-use sortnet::network::{Network, compute_layers};
-use sortnet::topology::{CpuTopology, pin_current_thread_to_cpu};
-use sortnet::verifier::{verify_exhaustive_scalar, verify_exhaustive_swar_comparators};
+use filum::network::{Network, compute_layers};
+use filum::topology::{CpuTopology, pin_current_thread_to_cpu};
+use filum::verifier::{verify_exhaustive_scalar, verify_exhaustive_swar_comparators};
 
 // ---------------------------------------------------------------------------
 // 100 ms Linux /proc/stat CPU utilization sampler

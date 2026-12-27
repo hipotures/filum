@@ -6,19 +6,19 @@
 
 use std::path::PathBuf;
 
-use sortnet::baselines::load_known_best_json;
-use sortnet::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
-use sortnet::lns_sat::{
+use filum::baselines::load_known_best_json;
+use filum::cegar_sat::{CegarConfig, CegarStatus, PrefixKind, synthesize_cegar};
+use filum::lns_sat::{
     LnsBatchConfig, LnsConfig, LnsMode, LnsStatus, LnsWorkItem, WindowEncoding, WindowGeometry,
     estimate_window_difficulty, optimize_window, optimize_window_with_options, run_lns_batch,
 };
-use sortnet::network::{Comparator, Network};
-use sortnet::sat_common::{
+use filum::network::{Comparator, Network};
+use filum::sat_common::{
     CnfBuilder, encode_at_least_k_totalizer, is_slice_self_dual, is_valid_non_trivial_window,
     lrat_check_binary,
 };
-use sortnet::topology::SchedMode;
-use sortnet::verifier::{verify_exhaustive_scalar, verify_exhaustive_swar};
+use filum::topology::SchedMode;
+use filum::verifier::{verify_exhaustive_scalar, verify_exhaustive_swar};
 
 fn assert_fully_valid(net: &Network, label: &str) {
     let swar = verify_exhaustive_swar(net);
@@ -398,7 +398,7 @@ fn calibrate_wire_subset_crossing_gates_sound() {
 #[test]
 fn calibrate_cnf_builder_stack_normalize_and_csr() {
     use nodus::Lit;
-    use sortnet::sat_common::{CnfBuilder, normalize_clause};
+    use filum::sat_common::{CnfBuilder, normalize_clause};
 
     let mut cnf = CnfBuilder::new();
     let v: Vec<Lit> = (0..18).map(|_| cnf.new_var()).collect();
@@ -798,7 +798,7 @@ fn calibrate_self_dual_suffix_guard_asymmetric_suffix_sound() {
     // by appending one redundant non-self-dual comparator (0, 1) to the suffix.
     // Under self_dual=true, `is_slice_self_dual(suffix)` MUST be false and the solver must
     // preserve exact soundness parity (never dropping dual(v) unsafely).
-    let n6 = sortnet::baselines::builtin_network(6).unwrap();
+    let n6 = filum::baselines::builtin_network(6).unwrap();
     assert!(n6.is_self_dual());
     let mut asym = n6.clone();
     asym.comparators.push(Comparator::new(0, 1)); // makes last layer asymmetric, still valid
@@ -845,7 +845,7 @@ fn calibrate_compress_depth_delta_0_and_plus1_positive_control() {
     // 1. Construct a valid N=6 depth-6 network (by appending an extra non-parallel layer onto
     //    builtin N6L12D5's final wire pair) and verify CompressDepth(max_layers=3, delta=0)
     //    compresses a 4L window to 3L (depth 6 -> 5, size <= 13) with full double verification.
-    let n6 = sortnet::baselines::builtin_network(6).unwrap();
+    let n6 = filum::baselines::builtin_network(6).unwrap();
     assert_eq!(n6.size(), 12);
     assert_eq!(n6.depth(), 5);
     let mut n6_d6 = n6.clone();

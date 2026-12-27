@@ -659,7 +659,7 @@ impl VisualisPublisher {
     }
 }
 
-/// Generates a unique `sortnet-<prefix>-<short_hex>` experiment ID (<= 80 ASCII chars).
+/// Generates a unique `filum-<prefix>-<short_hex>` experiment ID (<= 80 ASCII chars).
 pub fn make_experiment_id(prefix: &str) -> String {
     let clean: String = prefix
         .chars()
@@ -676,7 +676,7 @@ pub fn make_experiment_id(prefix: &str) -> String {
     let max_prefix = 80usize.saturating_sub(1 + suffix.len());
     let p = &clean[..clean.len().min(max_prefix)];
     if p.is_empty() {
-        format!("sortnet-{short_uuid}")
+        format!("filum-{short_uuid}")
     } else {
         format!("{p}-{suffix}")
     }
@@ -1856,7 +1856,7 @@ mod tests {
 
     #[test]
     fn test_no_replace_rejects_collision() {
-        let dir = std::env::temp_dir().join(format!("sortnet_noreplace_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filum_noreplace_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("00000001.json");
@@ -1867,13 +1867,13 @@ mod tests {
 
     #[test]
     fn test_buffered_publish_and_solve_ms_floor() {
-        let dir = std::env::temp_dir().join(format!("sortnet_buf_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filum_buf_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut pub_v = VisualisPublisher::new(
             VisualisConfig {
                 spool_root: Some(dir.clone()),
-                experiment_id: "sortnet-buf-test".to_string(),
+                experiment_id: "filum-buf-test".to_string(),
                 title: "buf test".to_string(),
                 description: "test".to_string(),
                 session: None,
@@ -1932,13 +1932,13 @@ mod tests {
 
     #[test]
     fn test_marathon_buffered_publish() {
-        let dir = std::env::temp_dir().join(format!("sortnet_mar_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filum_mar_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut pub_v = VisualisPublisher::new_marathon(
             VisualisConfig {
                 spool_root: Some(dir.clone()),
-                experiment_id: "sortnet-mar-test".to_string(),
+                experiment_id: "filum-mar-test".to_string(),
                 title: "mar test".to_string(),
                 description: "test".to_string(),
                 session: None,
@@ -1949,7 +1949,7 @@ mod tests {
         .unwrap();
         pub_v.set_run_budget(300.0);
         pub_v.init("mar test", "test", None, None).unwrap();
-        let def_txt = fs::read_to_string(dir.join("sortnet-mar-test/definitions/00000001.json")).unwrap();
+        let def_txt = fs::read_to_string(dir.join("filum-mar-test/definitions/00000001.json")).unwrap();
         assert!(def_txt.contains("\"budget_s\": 300.0"));
         assert!(def_txt.contains("\"cadence_s\": 3.0"));
         let now = now_utc_rfc3339();
