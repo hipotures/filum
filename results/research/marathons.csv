@@ -1,0 +1,16 @@
+run,target,objective,layers,seeds,batch,policy,wall_s,unsat_per_min,windows,unsat,timeouts,improved,neutral,basins_fed,basins_swept,unique_cells_swept,map_elites_cells,knuth_attempts,knuth_hits,proj_hits,records
+n20-0-24x12,N20L93D11,reduce,3,24,12,off,60.03,256.8716,360,257,103,0,109,157,31,8,8,306,0,0,0
+n20-0-16x16,N20L93D11,reduce,3,16,16,off,60.03,265.8671,367,266,101,0,103,146,39,6,6,289,0,0,0
+n20-0-16x24,N20L93D11,reduce,3,16,24,off,60.05,267.7769,364,268,96,0,117,140,32,6,6,331,0,0,0
+n20-1-16x24,N20L93D11,reduce,3,16,24,off,60.05,272.7727,370,273,97,0,128,191,32,7,7,342,0,0,0
+n20-1-16x16,N20L93D11,reduce,3,16,16,off,60.15,268.3292,363,269,94,0,119,161,31,6,6,343,0,0,0
+n20-1-24x12,N20L93D11,reduce,3,24,12,off,60.04,259.8268,367,260,107,0,97,155,45,7,7,233,0,0,0
+n18-old-24x12,N18L77D12,depth delta 0,4,24,12,original neutral,60.05,138.8843,306,139,167,0,0,15,20,4,4,276,0,0,0
+n18-control-32x16,N18L77D12,depth delta 0,4,32,16,original neutral,60.05,143.8801,297,144,153,0,0,7,19,3,4,289,0,0,0
+n18-new-32x16,N18L77D12,depth delta 0,4,32,16,extended neutral,60.09,138.7918,297,139,158,0,11,12,22,5,5,285,0,0,0
+pair-baseline,N20L93D11,reduce,3,24,12,off,300.06,256.1488,1796,1281,515,0,457,710,234,,9,1112,0,0,0
+pair-observe,N20L93D11,reduce,3,16,16,observe,300.06,266.3467,1797,1332,465,0,596,766,158,9,9,1681,0,0,0
+depth-30min,N20L91D12,depth delta +1,4,24,12,original neutral,1800.04,125.2639,8482,3758,4724,0,1473,2913,887,,10,5660,0,0,0
+ml-control,N20L93D11,reduce,3,24,12,control,600.04,257.8828,3584,2579,1005,0,962,1379,448,,10,2406,0,0,0
+ml-profile-means,N20L93D11,reduce,3,24,12,profile-means,600.04,257.9828,3506,2580,926,0,1088,1563,312,,12,3172,0,0,0
+ml-retrain,N20L93D11,reduce,3,24,12,retrain,600.22,263.5034,3552,2636,916,0,1150,1618,318,,9,3285,0,0,0
