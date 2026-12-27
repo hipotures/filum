@@ -772,6 +772,9 @@ fn cmd_lns(args: &[String]) {
                     PathBuf::from("results/records")
                 }
             });
+        let baselines_dir = parse_flag_value(args, "--baselines-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("baselines"));
         let win_timeout_ms = parse_flag_value(args, "--win-timeout-ms")
             .or_else(|| parse_flag_value(args, "--stage1-ms"))
             .or_else(|| parse_flag_value(args, "--window-ms"))
@@ -822,9 +825,13 @@ fn cmd_lns(args: &[String]) {
             })
             .filter(|v: &Vec<usize>| !v.is_empty())
             .unwrap_or(default_spans);
+        let default_max_window_k = match marathon_mode {
+            MarathonMode::ReduceSize => 0,
+            MarathonMode::CompressDepth { .. } => 30,
+        };
         let max_window_k = parse_flag_value(args, "--max-window-k")
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
+            .unwrap_or(default_max_window_k);
         let knuth_orbit = parse_flag_value(args, "--knuth-orbit")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(4);
@@ -928,6 +935,7 @@ fn cmd_lns(args: &[String]) {
             rotate_secs,
             out_dir,
             records_dir,
+            baselines_dir,
             win_timeout_ms,
             escape_slack,
             self_dual,

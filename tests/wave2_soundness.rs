@@ -771,6 +771,7 @@ fn p4c_marathon_compress_depth_helpers_and_end_to_end() {
             rotate_secs: 60,
             out_dir: out_dir.clone(),
             records_dir: rec_dir.clone(),
+            baselines_dir: PathBuf::from("baselines"),
             win_timeout_ms: 2_000,
             escape_slack: 1,
             self_dual: SelfDualPolicy::Off,

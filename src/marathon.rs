@@ -108,6 +108,7 @@ pub struct MarathonConfig {
     pub rotate_secs: u64,
     pub out_dir: PathBuf,
     pub records_dir: PathBuf,
+    pub baselines_dir: PathBuf,
     pub win_timeout_ms: u64,
     pub escape_slack: usize,
     pub self_dual: SelfDualPolicy,
@@ -1392,6 +1393,7 @@ struct SharedTargetControl {
     /// Single-flight refill guard: prevents concurrent CCD0 workers from popping and
     /// discarding distinct archive cells when `work_queue` runs dry.
     refill_lock: Mutex<()>,
+    empty_warned: AtomicBool,
     stop_flag: Arc<AtomicBool>,
     pause_flag: AtomicBool,
     best_size: AtomicU64,
@@ -1439,6 +1441,32 @@ impl SharedTargetControl {
             max_window_k,
             mode,
         );
+        if wins.is_empty() {
+            self.empty_warned.store(true, Ordering::Release);
+            let layers = seed.layers();
+            let mut min_k = usize::MAX;
+            let mut max_k = 0usize;
+            for &span in layer_spans {
+                for geom in generate_layer_windows(seed, span) {
+                    let k = estimate_window_k(&layers, &geom);
+                    min_k = min_k.min(k);
+                    max_k = max_k.max(k);
+                }
+            }
+            let k_range = if min_k <= max_k {
+                format!("{min_k}..={max_k}")
+            } else {
+                "none".to_string()
+            };
+            eprintln!(
+                "WARNING: build_marathon_windows_for_mode returned 0 windows for target N{}L{}D{} (spans={layer_spans:?}, max_window_k={max_window_k}, available window k={k_range}). Increase --max-window-k or pass 0 for unlimited.",
+                seed.n,
+                seed.size(),
+                seed.depth()
+            );
+        } else {
+            self.empty_warned.store(false, Ordering::Release);
+        }
         let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
         wq.clear();
         for w in wins {
@@ -1540,8 +1568,17 @@ impl SharedTargetControl {
         let mix = seed_counter.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
         let wins = build_marathon_windows_for_mode(&basin_net, layer_spans, policy, mix, max_window_k, mode);
         if wins.is_empty() {
+            if !self.empty_warned.swap(true, Ordering::AcqRel) {
+                eprintln!(
+                    "WARNING: 0 SAT-LNS windows match max_window_k={max_window_k} for basin N{}L{}D{} (spans={layer_spans:?}); workers will back off instead of spinning.",
+                    basin_net.n,
+                    basin_net.size(),
+                    basin_net.depth()
+                );
+            }
             return None;
         }
+        self.empty_warned.store(false, Ordering::Release);
         let arc_net = Arc::new(basin_net);
         let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
         if self.epoch.load(Ordering::Acquire) != ep {
@@ -1759,7 +1796,7 @@ pub fn run_split_ccd_marathon(
             }
         }
     };
-    let n19_thresholds = load_projection_thresholds(Path::new("baselines"), 19);
+    let n19_thresholds = load_projection_thresholds(&cfg.baselines_dir, 19);
 
     let mut active_idx = 0usize;
     let initial_best = states[active_idx].best.clone();
@@ -1771,6 +1808,7 @@ pub fn run_split_ccd_marathon(
         queue: Arc::new(MapElitesArchive::new(initial_best.n)),
         work_queue: Mutex::new(VecDeque::new()),
         refill_lock: Mutex::new(()),
+        empty_warned: AtomicBool::new(false),
         stop_flag: Arc::new(AtomicBool::new(false)),
         pause_flag: AtomicBool::new(false),
         best_size: AtomicU64::new(initial_best.size() as u64),
@@ -2200,7 +2238,7 @@ pub fn run_split_ccd_marathon(
                     break;
                 }
                 let Some(item) = w_shared.next_window(&w_spans, w_policy, &w_seed_ctr, max_window_k, mode) else {
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(250));
                     continue;
                 };
                 if item.epoch != w_shared.epoch.load(Ordering::Acquire) {
@@ -3325,6 +3363,7 @@ mod tests {
             queue: Arc::clone(&queue),
             work_queue: Mutex::new(VecDeque::new()),
             refill_lock: Mutex::new(()),
+            empty_warned: AtomicBool::new(false),
             stop_flag: Arc::new(AtomicBool::new(false)),
             pause_flag: AtomicBool::new(false),
             best_size: AtomicU64::new(n6.size() as u64),
