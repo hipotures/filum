@@ -487,11 +487,11 @@ pub fn compute_map_elites_descriptor(net: &Network) -> MapElitesDescriptor {
     let l012_end = layers.len().min(3);
     let log2_op3 = fast_log2_op3(n, &layers[..l012_end]);
     let bin_op3: u8 = if n >= 17 {
-        if log2_op3 < 10.7 {
+        if log2_op3 < 10.65 {
             0
-        } else if log2_op3 < 11.2 {
+        } else if log2_op3 < 11.15 {
             1
-        } else if log2_op3 < 11.6 {
+        } else if log2_op3 < 11.45 {
             2
         } else {
             3
@@ -523,11 +523,11 @@ pub fn compute_map_elites_descriptor(net: &Network) -> MapElitesDescriptor {
             .sum::<f64>()
             / (layers.len() as f64)
     };
-    let bin_fill: u8 = if fill_var < 0.8 {
+    let bin_fill: u8 = if fill_var < 0.90 {
         0
-    } else if fill_var < 1.4 {
+    } else if fill_var < 1.15 {
         1
-    } else if fill_var < 2.0 {
+    } else if fill_var < 1.70 {
         2
     } else {
         3
@@ -578,9 +578,9 @@ pub fn compute_map_elites_descriptor(net: &Network) -> MapElitesDescriptor {
         ent
     };
     let bin_h3: u8 = if n >= 17 {
-        if h3 < 6.55 {
+        if h3 < 6.50 {
             0
-        } else if h3 < 6.80 {
+        } else if h3 < 6.88 {
             1
         } else {
             2
@@ -629,9 +629,9 @@ pub fn compute_map_elites_descriptor(net: &Network) -> MapElitesDescriptor {
     let (sym_bins, bin_sym) = if (n & 1) == 0 {
         let is_sd = flat_u == 0 && canon.is_self_dual();
         (2usize, if is_sd { 0u8 } else { 1u8 })
-    } else if flat_u <= 20 {
+    } else if flat_u <= 25 {
         (3usize, 0u8)
-    } else if flat_u <= 32 {
+    } else if flat_u <= 30 {
         (3usize, 1u8)
     } else {
         (3usize, 2u8)
