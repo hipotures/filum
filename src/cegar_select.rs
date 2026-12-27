@@ -195,6 +195,8 @@ fn propagate_u32_branchless(comps: &[Comparator], mut x: u32) -> u32 {
 /// and principled CEGAR counterexample batch selection.
 pub struct CegarSelector {
     op_bitset: OutputBitset,
+    // The bitset itself is the cache value. None until a prefix has been evaluated.
+    cached_prefix: Option<Vec<Comparator>>,
     // Reusable buffers for `select_batch`.
     avail: Vec<u32>,
     inv_masks: Vec<u32>,
@@ -214,6 +216,7 @@ impl CegarSelector {
     pub fn new() -> Self {
         Self {
             op_bitset: OutputBitset::new(0),
+            cached_prefix: None,
             avail: Vec::new(),
             inv_masks: Vec::new(),
             inv_counts: Vec::new(),
@@ -243,10 +246,23 @@ impl CegarSelector {
     /// Uses exact leading-disjoint-`L0` image reduction (`3^P * 2^(n-2P)` vs `2^n`, up to 17x fewer
     /// chunks on `N=20`) combined with branchless 64x8 butterfly transpose.
     pub fn extract_output_bitset(&mut self, n: usize, prefix: &[Comparator]) -> &OutputBitset {
+        // Knuth variants change the suffix only. Always re-evaluate suffix failures.
+        if self.op_bitset.n == n && self.cached_prefix.as_deref() == Some(prefix) {
+            return &self.op_bitset;
+        }
+        let mut key = self.cached_prefix.take().unwrap_or_default();
+        self.compute_output_bitset(n, prefix);
+        key.clear();
+        key.extend_from_slice(prefix);
+        self.cached_prefix = Some(key);
+        &self.op_bitset
+    }
+
+    fn compute_output_bitset(&mut self, n: usize, prefix: &[Comparator]) {
         self.reset_bitset(n);
         if n == 0 {
             self.op_bitset.insert(0);
-            return &self.op_bitset;
+            return;
         }
 
         let (l0_len, pairs, p_len, singles, s_len) = extract_disjoint_l0(n, prefix);
@@ -324,7 +340,7 @@ impl CegarSelector {
                     break;
                 }
             }
-            return &self.op_bitset;
+            return;
         }
 
         // Standard exact path when fewer than 5 disjoint leading comparators exist.
@@ -355,7 +371,6 @@ impl CegarSelector {
                 self.op_bitset.insert(v);
             }
         }
-        &self.op_bitset
     }
 
     /// Extracts exact `O(P)`, the unsorted subset `op_unsorted`, and the subset `failing_ps`
@@ -803,6 +818,25 @@ mod tests {
                 assert_eq!(out[lane], expected, "mismatch at n={n}, lane={lane}");
             }
         }
+    }
+
+    #[test]
+    fn cached_prefix_respects_width_order_and_suffix() {
+        let mut sel = CegarSelector::new();
+        let a = Comparator { i: 0, j: 1 };
+        let b = Comparator { i: 1, j: 2 };
+        for (n, prefix) in [(3, [a, b]), (4, [a, b]), (4, [b, a]), (3, [a, b])] {
+            let expected = output_bitset_of_comparators(n, &prefix);
+            for suffix in [[a], [b]] {
+                let (op, unsorted, failures) = sel.extract_op_and_failing_ps(n, &prefix, &suffix);
+                assert_eq!(op, &expected);
+                let reference: Vec<_> = unsorted.into_iter()
+                    .filter(|&v| !suffix_is_sorted(n, &suffix, v))
+                    .collect();
+                assert_eq!(failures, reference);
+            }
+        }
+        assert_eq!(sel.extract_output_bitset(3, &[]), &output_bitset_of_comparators(3, &[]));
     }
 
     #[test]
