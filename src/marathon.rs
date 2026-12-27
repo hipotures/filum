@@ -2137,10 +2137,24 @@ pub fn run_split_ccd_marathon(
             let mut best_cand = recent_cand.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(ref b) = res.best {
                 let depth_ok = max_depth.is_none_or(|md| b.depth() <= md);
-                if depth_ok && (b.size() < best_sz || (b.size() == best_sz && b.depth() < best_dp)) {
-                    let replace = best_cand
-                        .as_ref()
-                        .is_none_or(|prev| is_strict_improvement(b, prev));
+                let better = match mode {
+                    MarathonMode::ReduceSize => {
+                        depth_ok && (b.size() < best_sz || (b.size() == best_sz && b.depth() < best_dp))
+                    }
+                    MarathonMode::CompressDepth { target_delta } => {
+                        let cap = ((base_sz as isize) + target_delta).max(0) as usize;
+                        b.size() <= cap
+                            && (b.depth() < best_dp || (b.depth() == best_dp && b.size() < best_sz))
+                    }
+                };
+                if better {
+                    let replace = best_cand.as_ref().is_none_or(|prev| match mode {
+                        MarathonMode::ReduceSize => is_strict_improvement(b, prev),
+                        MarathonMode::CompressDepth { .. } => {
+                            b.depth() < prev.depth()
+                                || (b.depth() == prev.depth() && b.size() < prev.size())
+                        }
+                    });
                     if replace {
                         best_cand = Some(b.clone());
                     }
