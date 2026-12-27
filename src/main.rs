@@ -58,8 +58,7 @@ fn usage_text() -> &'static str {
               [--portfolio-ms MS] [--window-ms MS] [--seeds K] [--batch K] [--rng-seed U64]
               [--sched flat16|ccd0-8t|ccd1-8t|dual16|split-ccd] [--stage1-ms MS] [--stage2-ms MS]
               [--secs S] [--out-dir DIR] [--win-timeout-ms MS] [--escape-slack K]
-              [--self-dual auto|on|off|near] [--sym-defect B] [--sym-lag1]
-              [--late-cones] [--late-cones-max K]
+              [--self-dual auto|on|off] [--late-cones] [--late-cones-max K]
               [--telemetry-secs F] [--checkpoint-secs S]
               [--max-queue K] [--rotate-secs S] [--baselines-dir DIR] [--layer-spans 3]
               [--max-window-k K] [--knuth-orbit K] [--records-dir DIR]
@@ -791,22 +790,16 @@ fn cmd_lns(args: &[String]) {
         let self_dual = parse_flag_value(args, "--self-dual")
             .map(|s| {
                 SelfDualPolicy::parse(&s).unwrap_or_else(|| {
-                    eprintln!("unknown --self-dual '{s}' (expected auto|on|off|near)");
+                    eprintln!("unknown --self-dual '{s}' (expected auto|on|off)");
                     process::exit(2);
                 })
             })
             .unwrap_or(SelfDualPolicy::Auto);
-        let sym_defect = parse_flag_value(args, "--sym-defect")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(3);
-        let sym_lag1 = has_flag(args, "--sym-lag1");
         let late_cones = has_flag(args, "--late-cones");
         let late_cones_max = parse_flag_value(args, "--late-cones-max")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(2);
         let p5 = MarathonP5Options {
-            sym_defect,
-            sym_lag1,
             late_cones,
             late_cones_max,
         };
@@ -912,15 +905,6 @@ fn cmd_lns(args: &[String]) {
             } else {
                 String::new()
             };
-            let sym_str = if self_dual == SelfDualPolicy::Near {
-                if sym_lag1 {
-                    format!(" · near(b={sym_defect},lag1)")
-                } else {
-                    format!(" · near(b={sym_defect})")
-                }
-            } else {
-                String::new()
-            };
             let cone_str = if late_cones {
                 format!(" · cones{late_cones_max}")
             } else {
@@ -943,7 +927,7 @@ fn cmd_lns(args: &[String]) {
                 }
             };
             format!(
-                "{target_str} · {}+{} · {spans_str}L · {to_str}{k_str}{orb_str}{sym_str}{cone_str} · {dur_str}",
+                "{target_str} · {}+{} · {spans_str}L · {to_str}{k_str}{orb_str}{cone_str} · {dur_str}",
                 c0.len(),
                 c1.len()
             )
@@ -1026,7 +1010,7 @@ fn cmd_lns(args: &[String]) {
     let self_dual_policy = parse_flag_value(args, "--self-dual")
         .map(|s| {
             SelfDualPolicy::parse(&s).unwrap_or_else(|| {
-                eprintln!("unknown --self-dual '{s}' (expected auto|on|off|near)");
+                eprintln!("unknown --self-dual '{s}' (expected auto|on|off)");
                 process::exit(2);
             })
         })

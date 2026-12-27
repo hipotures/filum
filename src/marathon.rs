@@ -34,9 +34,9 @@ use crate::evolver::{
     sorter_hunter_walk_with_control,
 };
 use crate::lns_sat::{
-    LateConeConfig, LnsConfig, LnsMode, LnsStatus, SymmetryMode, WindowEncoding, WindowGeometry,
+    LateConeConfig, LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry,
     estimate_window_difficulty, generate_late_wire_cones, generate_layer_windows,
-    optimize_window_with_symmetry,
+    optimize_window_with_selector,
 };
 use crate::network::{Comparator, MAX_SWAR_N, Network, SWAR_BASIS};
 use crate::telemetry::{
@@ -58,9 +58,6 @@ pub enum SelfDualPolicy {
     On,
     /// Always run asymmetric `self_dual=false` sweeps.
     Off,
-    /// Partial / staggered reflection symmetry (unlocks odd-`N` middle wire `m = (n-1)/2`
-    /// with bounded non-mid defect budget `sym_defect`; never skips `dual(v)`).
-    Near,
 }
 
 impl SelfDualPolicy {
@@ -69,7 +66,6 @@ impl SelfDualPolicy {
             "auto" => Some(Self::Auto),
             "on" | "true" | "1" => Some(Self::On),
             "off" | "false" | "0" => Some(Self::Off),
-            "near" => Some(Self::Near),
             _ => None,
         }
     }
@@ -79,18 +75,13 @@ impl SelfDualPolicy {
             Self::Auto => "auto",
             Self::On => "on",
             Self::Off => "off",
-            Self::Near => "near",
         }
     }
 }
 
-/// Optional Wave 2 Phase 5 (`P5a` odd-`N` near-self-dual, `P5b` late `WireSubset` cones) options.
+/// Optional Wave 2 Phase 5 (`P5b` late `WireSubset` cones) options for marathon runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarathonP5Options {
-    /// Bounded non-mid non-self-mirror reflection defect budget for [`SelfDualPolicy::Near`].
-    pub sym_defect: usize,
-    /// Use staggered `lag <= 1` reflection matching for [`SelfDualPolicy::Near`].
-    pub sym_lag1: bool,
     /// Append budgeted late-layer (`start_layer >= 5`, `cross <= 5`, `5..7L`) `WireSubset` cones
     /// after the fast `3L` pass on each basin (`P5b`).
     pub late_cones: bool,
@@ -101,8 +92,6 @@ pub struct MarathonP5Options {
 impl Default for MarathonP5Options {
     fn default() -> Self {
         Self {
-            sym_defect: 3,
-            sym_lag1: false,
             late_cones: false,
             late_cones_max: 2,
         }
@@ -1280,29 +1269,21 @@ pub fn build_marathon_windows_full(
 ) -> Vec<ScheduledWindow> {
     let is_even = (net.n & 1) == 0;
     let is_sd_net = net.is_self_dual();
-    let sym_modes: Vec<SymmetryMode> = match (is_even, policy) {
-        (false, SelfDualPolicy::Near) => vec![SymmetryMode::NearSelfDual {
-            sym_defect: p5.sym_defect,
-            lag1: p5.sym_lag1,
-        }],
-        (false, _) => vec![SymmetryMode::None],
-        (true, SelfDualPolicy::Off) => vec![SymmetryMode::None],
-        (true, SelfDualPolicy::Near) => vec![SymmetryMode::NearSelfDual {
-            sym_defect: p5.sym_defect,
-            lag1: p5.sym_lag1,
-        }],
+    let sd_modes: Vec<bool> = match (is_even, policy) {
+        (false, _) => vec![false],
+        (true, SelfDualPolicy::Off) => vec![false],
         (true, SelfDualPolicy::On) => {
             if is_sd_net {
-                vec![SymmetryMode::StrictSelfDual]
+                vec![true]
             } else {
-                vec![SymmetryMode::None]
+                vec![false]
             }
         }
         (true, SelfDualPolicy::Auto) => {
             if is_sd_net {
-                vec![SymmetryMode::StrictSelfDual, SymmetryMode::None]
+                vec![true, false]
             } else {
-                vec![SymmetryMode::None]
+                vec![false]
             }
         }
     };
@@ -1315,8 +1296,7 @@ pub fn build_marathon_windows_full(
     } else {
         max_window_k
     };
-    for &sym_mode in &sym_modes {
-        let sd = matches!(sym_mode, SymmetryMode::StrictSelfDual);
+    for &sd in &sd_modes {
         for &span in layer_spans {
             if span == 0 || span > net.depth() {
                 continue;
@@ -1383,7 +1363,6 @@ pub fn build_marathon_windows_full(
                     geom,
                     extra_layers: 0,
                     self_dual: sd,
-                    sym_mode,
                     seed: base_seed.wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                     priority,
                 });
@@ -1415,7 +1394,6 @@ pub fn build_marathon_windows_full(
                 geom,
                 extra_layers: 0,
                 self_dual: false,
-                sym_mode: SymmetryMode::None,
                 seed: base_seed.wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 priority: (total_cones - idx) as u64,
             });
@@ -1434,7 +1412,6 @@ pub struct ScheduledWindow {
     pub geom: WindowGeometry,
     pub extra_layers: usize,
     pub self_dual: bool,
-    pub sym_mode: SymmetryMode,
     pub seed: u64,
     pub priority: u64,
 }
@@ -1455,7 +1432,6 @@ struct WindowCompletion {
     cegar_rounds: usize,
     status: LnsStatus,
     self_dual: bool,
-    sym_mode: SymmetryMode,
     is_cone: bool,
     knuth_attempts: usize,
     knuth_hit: bool,
@@ -2029,15 +2005,7 @@ pub fn run_split_ccd_marathon_with_p5(
         },
         ConfigRow {
             key: "self_dual".to_string(),
-            value: if cfg.self_dual == SelfDualPolicy::Near {
-                if p5.sym_lag1 {
-                    format!("near(b={},lag1)", p5.sym_defect)
-                } else {
-                    format!("near(b={})", p5.sym_defect)
-                }
-            } else {
-                cfg.self_dual.as_str().to_string()
-            },
+            value: cfg.self_dual.as_str().to_string(),
         },
         ConfigRow {
             key: "layer_spans".to_string(),
@@ -2240,7 +2208,7 @@ pub fn run_split_ccd_marathon_with_p5(
                 hunter_burst_idx
             };
             let walk_self_dual = match (is_even, ev_self_dual) {
-                (false, _) | (true, SelfDualPolicy::Off) | (true, SelfDualPolicy::Near) => false,
+                (false, _) | (true, SelfDualPolicy::Off) => false,
                 (true, SelfDualPolicy::On) => elite.is_self_dual(),
                 (true, SelfDualPolicy::Auto) => (mode_parity & 1) == 0 && elite.is_self_dual(),
             };
@@ -2452,12 +2420,12 @@ pub fn run_split_ccd_marathon_with_p5(
                     knuth_orbit_budget: eff_knuth_orbit,
                     ..Default::default()
                 };
-                let res = optimize_window_with_symmetry(
+                let res = optimize_window_with_selector(
                     &item.basin,
                     &item.window.geom,
                     &wcfg,
                     item.window.extra_layers,
-                    item.window.sym_mode,
+                    item.window.self_dual,
                     &mut selector,
                 );
 
@@ -2496,12 +2464,12 @@ pub fn run_split_ccd_marathon_with_p5(
                             adaptive_cutoff: true,
                             ..Default::default()
                         };
-                        let nres = optimize_window_with_symmetry(
+                        let nres = optimize_window_with_selector(
                             &item.basin,
                             &sub_geom,
                             &ncfg,
                             0,
-                            item.window.sym_mode,
+                            item.window.self_dual,
                             &mut selector,
                         );
                         if nres.status == LnsStatus::Neutral {
@@ -2519,7 +2487,6 @@ pub fn run_split_ccd_marathon_with_p5(
                     cegar_rounds: res.telemetry.cegar_rounds,
                     status: res.status,
                     self_dual: item.window.self_dual,
-                    sym_mode: item.window.sym_mode,
                     is_cone: matches!(item.window.geom, WindowGeometry::WireSubset { .. }),
                     knuth_attempts: res.knuth_orbit_attempted,
                     knuth_hit: res.knuth_orbit_hit,
@@ -2951,12 +2918,10 @@ pub fn run_split_ccd_marathon_with_p5(
                 status: format!("{:?}", w.status).to_ascii_uppercase(),
                 self_dual: if w.is_cone {
                     "cone".to_string()
+                } else if w.self_dual {
+                    "self-dual".to_string()
                 } else {
-                    match w.sym_mode {
-                        SymmetryMode::StrictSelfDual => "self-dual".to_string(),
-                        SymmetryMode::NearSelfDual { .. } => "near-sd".to_string(),
-                        SymmetryMode::None => "asymmetric".to_string(),
-                    }
+                    "asymmetric".to_string()
                 },
             });
         }
@@ -3205,12 +3170,10 @@ pub fn run_split_ccd_marathon_with_p5(
             status: format!("{:?}", w.status).to_ascii_uppercase(),
             self_dual: if w.is_cone {
                 "cone".to_string()
+            } else if w.self_dual {
+                "self-dual".to_string()
             } else {
-                match w.sym_mode {
-                    SymmetryMode::StrictSelfDual => "self-dual".to_string(),
-                    SymmetryMode::NearSelfDual { .. } => "near-sd".to_string(),
-                    SymmetryMode::None => "asymmetric".to_string(),
-                }
+                "asymmetric".to_string()
             },
         });
     }
@@ -3418,7 +3381,6 @@ mod tests {
         assert_eq!(SelfDualPolicy::parse("auto"), Some(SelfDualPolicy::Auto));
         assert_eq!(SelfDualPolicy::parse("on"), Some(SelfDualPolicy::On));
         assert_eq!(SelfDualPolicy::parse("off"), Some(SelfDualPolicy::Off));
-        assert_eq!(SelfDualPolicy::parse("near"), Some(SelfDualPolicy::Near));
         assert_eq!(SelfDualPolicy::parse("bogus"), None);
     }
 
