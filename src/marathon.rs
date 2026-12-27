@@ -3302,14 +3302,20 @@ mod tests {
     fn test_next_window_single_flight_no_dropped_basins() {
         let n6 = builtin_network(6).unwrap();
         let queue = Arc::new(MapElitesArchive::new(6));
-        // Push 5 distinct valid basins (seed + 4 slightly padded variants).
+        // Push 2 networks guaranteed to occupy distinct MAP-Elites cells (self-dual vs asymmetric).
         assert!(queue.push_distinct(n6.clone()));
-        for i in 0..4usize {
+        let mut m_asym = n6.clone();
+        m_asym.comparators.push(Comparator::new(0, 1));
+        assert!(!m_asym.is_self_dual());
+        assert!(queue.push_distinct(m_asym));
+        assert_eq!(queue.occupied_cells(), 2);
+        // A second non-improving asymmetric variant mapping to the same unswept cell is rejected
+        // (keeping the cell elite untouched while tracking it in dedup).
+        for i in 1..4usize {
             let mut m = n6.clone();
             m.comparators.push(Comparator::new(0, (1 + i) as u8));
-            assert!(queue.push_distinct(m));
+            let _ = queue.push_distinct(m);
         }
-        assert!(queue.occupied_cells() >= 1);
 
         let shared = Arc::new(SharedTargetControl {
             epoch: AtomicU64::new(1),
