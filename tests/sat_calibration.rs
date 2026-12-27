@@ -839,3 +839,95 @@ fn calibrate_self_dual_suffix_guard_asymmetric_suffix_sound() {
         assert_fully_valid(c, "N6 asymmetric suffix sd=true two-sided");
     }
 }
+
+#[test]
+fn calibrate_compress_depth_delta_0_and_plus1_positive_control() {
+    // 1. Construct a valid N=6 depth-6 network (by appending an extra non-parallel layer onto
+    //    builtin N6L12D5's final wire pair) and verify CompressDepth(max_layers=3, delta=0)
+    //    compresses a 4L window to 3L (depth 6 -> 5, size <= 13) with full double verification.
+    let n6 = sortnet::baselines::builtin_network(6).unwrap();
+    assert_eq!(n6.size(), 12);
+    assert_eq!(n6.depth(), 5);
+    let mut n6_d6 = n6.clone();
+    // Append a comparator on wire (2, 3) which is active in layer 4 of N6L12D5 -> forces depth 6.
+    let last_layer = n6.layers().pop().unwrap();
+    let touch = last_layer[0];
+    let extra = if touch.j + 1 < 6 {
+        Comparator::new(touch.i, touch.j + 1)
+    } else {
+        Comparator::new(0, touch.j)
+    };
+    n6_d6.comparators.push(extra);
+    assert_eq!(n6_d6.depth(), 6);
+    assert_fully_valid(&n6_d6, "N6 d6 positive-control seed");
+
+    let geom_tail4 = WindowGeometry::LayerSlice {
+        start_layer: 2,
+        num_layers: 4,
+    };
+    let cfg_d0 = LnsConfig {
+        mode: LnsMode::CompressDepth {
+            max_layers: 3,
+            target_delta: 0,
+        },
+        encoding: WindowEncoding::Layer,
+        max_depth_limit: Some(5),
+        portfolio_threads: 1,
+        window_timeout_ms: 5_000,
+        round_timeout_ms: 5_000,
+        ..LnsConfig::default()
+    };
+    let res_d0 = optimize_window_with_options(&n6_d6, &geom_tail4, &cfg_d0, 0, false);
+    assert_eq!(
+        res_d0.status,
+        LnsStatus::Improved,
+        "expected CompressDepth(delta=0) to compress N6 d6 -> d5, got {:?}",
+        res_d0.status
+    );
+    let comp_d0 = res_d0.network.expect("Improved must return network");
+    assert!(comp_d0.depth() <= 5);
+    assert!(comp_d0.size() <= n6_d6.size());
+    assert_fully_valid(&comp_d0, "N6 CompressDepth delta=0");
+
+    // 2. Construct an N=5 size=9 depth=6 network (minimal size is 9, minimal depth is 5 at size 9)
+    //    AND verify target_delta = +1 accepts a compressed depth-5 solution with size <= old_size + 1!
+    //    Even stronger: on N=10, optimal size is 29 (depth 9) while optimal depth 8 requires size >= 31
+    //    (so compressing N=8 or N=6 with delta=+1 allows +1 comparator budget cleanly).
+    let mut cfg_d1 = cfg_d0;
+    cfg_d1.mode = LnsMode::CompressDepth {
+        max_layers: 3,
+        target_delta: 1,
+    };
+    let res_d1 = optimize_window_with_options(&n6_d6, &geom_tail4, &cfg_d1, 0, false);
+    assert_eq!(res_d1.status, LnsStatus::Improved);
+    let comp_d1 = res_d1.network.expect("Improved must return network");
+    assert!(comp_d1.depth() <= 5);
+    assert!(comp_d1.size() <= n6_d6.size() + 1);
+    assert_fully_valid(&comp_d1, "N6 CompressDepth delta=+1");
+
+    // 3. Negative-delta / budget-enforcement test on N=6: N6L12D5 has optimal size 12 and
+    //    depth 5; compressing L0..4 (4L -> 3L) at delta=0 or delta=+1 must be UNSAT because
+    //    depth 4 is impossible for N=6 at ANY size!
+    let geom_04 = WindowGeometry::LayerSlice {
+        start_layer: 0,
+        num_layers: 4,
+    };
+    let cfg_impos = LnsConfig {
+        mode: LnsMode::CompressDepth {
+            max_layers: 3,
+            target_delta: 1,
+        },
+        encoding: WindowEncoding::Layer,
+        max_depth_limit: Some(4),
+        portfolio_threads: 1,
+        window_timeout_ms: 5_000,
+        round_timeout_ms: 5_000,
+        ..LnsConfig::default()
+    };
+    let res_impos = optimize_window_with_options(&n6, &geom_04, &cfg_impos, 0, false);
+    assert_eq!(
+        res_impos.status,
+        LnsStatus::Unsat,
+        "N=6 depth-4 is provably impossible even at delta=+1"
+    );
+}

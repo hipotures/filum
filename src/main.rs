@@ -15,7 +15,7 @@ use sortnet::evolver::{
     EvolverConfig, NetworkSink, run_evolver, sorter_hunter_walk, sorter_hunter_walk_with_control,
 };
 use sortnet::lns_sat::{
-    LnsBatchConfig, LnsConfig, LnsMode, LnsStatus, LnsWorkItem, WindowEncoding,
+    LnsBatchConfig, LnsConfig, LnsMode, LnsStatus, LnsWorkItem, WindowEncoding, WindowGeometry,
     estimate_window_difficulty, generate_comparator_windows, generate_layer_windows,
     generate_wire_subset_windows, run_lns_batch, sweep_windows,
 };
@@ -51,8 +51,9 @@ fn usage_text() -> &'static str {
                  [--perturb K] [--keep-prefix K] [--escape-slack K] [--stop-first] [--out PATH]
   sortnet lns (--in <network-file> | --target <ID> | --targets <CSV>)
               [--geom slice|layers|wires] [--len K] [--stride S]
-              [--band-wires M] [--layer-span L] [--mode reduce|neutral|depth] [--drop K]
-              [--max-depth D] [--encoding auto|slot|layer] [--threads T] [--round-ms MS]
+              [--band-wires M] [--layer-span L] [--start-layer L]
+              [--mode reduce|neutral|depth] [--drop K] [--delta I]
+              [--allow-extra-wires K] [--max-depth D] [--encoding auto|slot|layer] [--threads T] [--round-ms MS]
               [--portfolio-ms MS] [--window-ms MS] [--seeds K] [--batch K] [--rng-seed U64]
               [--sched flat16|ccd0-8t|ccd1-8t|dual16|split-ccd] [--stage1-ms MS] [--stage2-ms MS]
               [--secs S] [--out-dir DIR] [--win-timeout-ms MS] [--escape-slack K]
@@ -892,11 +893,17 @@ fn cmd_lns(args: &[String]) {
         return;
     }
 
-    let in_path = parse_flag_value(args, "--in").unwrap_or_else(|| usage());
-    let net = load_network_file(Path::new(&in_path)).unwrap_or_else(|e| {
-        eprintln!("error loading {in_path}: {e}");
-        process::exit(1);
-    });
+    let net = if let Some(in_path) = parse_flag_value(args, "--in") {
+        load_network_file(Path::new(&in_path)).unwrap_or_else(|e| {
+            eprintln!("error loading {in_path}: {e}");
+            process::exit(1);
+        })
+    } else if has_flag(args, "--target") {
+        let mut t = resolve_marathon_targets(args);
+        t.remove(0).initial_network
+    } else {
+        usage()
+    };
     let geom_name = parse_flag_value(args, "--geom").unwrap_or_else(|| "slice".to_string());
     let len = parse_flag_value(args, "--len")
         .and_then(|s| s.parse::<usize>().ok())
@@ -910,11 +917,31 @@ fn cmd_lns(args: &[String]) {
     let layer_span = parse_flag_value(args, "--layer-span")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(3);
+    let start_layer_filter =
+        parse_flag_value(args, "--start-layer").and_then(|s| s.parse::<usize>().ok());
     let mode_name = parse_flag_value(args, "--mode").unwrap_or_else(|| "reduce".to_string());
     let drop_k = parse_flag_value(args, "--drop")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1);
-    let max_depth = parse_flag_value(args, "--max-depth").and_then(|s| s.parse::<usize>().ok());
+    let delta_k = parse_flag_value(args, "--delta")
+        .and_then(|s| s.parse::<isize>().ok())
+        .unwrap_or(0);
+    let allow_extra_wires = parse_flag_value(args, "--allow-extra-wires")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let self_dual_policy = parse_flag_value(args, "--self-dual")
+        .map(|s| {
+            SelfDualPolicy::parse(&s).unwrap_or_else(|| {
+                eprintln!("unknown --self-dual '{s}' (expected auto|on|off)");
+                process::exit(2);
+            })
+        })
+        .unwrap_or(SelfDualPolicy::Off);
+    let max_depth = parse_flag_value(args, "--max-depth")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| {
+            (mode_name == "depth").then_some(net.depth().saturating_sub(1))
+        });
     let enc_name = parse_flag_value(args, "--encoding").unwrap_or_else(|| "auto".to_string());
     let threads = parse_flag_value(args, "--threads")
         .and_then(|s| s.parse::<usize>().ok())
@@ -946,8 +973,9 @@ fn cmd_lns(args: &[String]) {
     let mode = match mode_name.as_str() {
         "reduce" => LnsMode::ReduceSize { target_drop: drop_k },
         "neutral" => LnsMode::NeutralJump,
-        "depth" => LnsMode::ReduceDepth {
+        "depth" => LnsMode::CompressDepth {
             max_layers: layer_span.saturating_sub(1).max(1),
+            target_delta: delta_k,
         },
         other => {
             eprintln!("unknown --mode '{other}'");
@@ -964,7 +992,7 @@ fn cmd_lns(args: &[String]) {
         }
     };
 
-    let windows = match geom_name.as_str() {
+    let mut windows = match geom_name.as_str() {
         "slice" => generate_comparator_windows(&net, len, stride),
         "layers" => generate_layer_windows(&net, layer_span),
         "wires" => generate_wire_subset_windows(&net, band_wires, layer_span),
@@ -973,10 +1001,18 @@ fn cmd_lns(args: &[String]) {
             process::exit(2);
         }
     };
+    if let Some(sl_req) = start_layer_filter {
+        windows.retain(|g| match g {
+            WindowGeometry::LayerSlice { start_layer, .. }
+            | WindowGeometry::WireSubset { start_layer, .. } => *start_layer == sl_req,
+            WindowGeometry::ComparatorSlice { .. } => true,
+        });
+    }
     let cfg = LnsConfig {
         mode,
         encoding,
         max_depth_limit: max_depth,
+        allow_extra_wires,
         initial_seeds,
         batch_size,
         round_timeout_ms: round_ms,
@@ -997,20 +1033,29 @@ fn cmd_lns(args: &[String]) {
     );
     check_a2_or_exit(&a2, &mut telemetry, "lns");
 
+    let sd_modes: Vec<bool> = match (net.n.is_multiple_of(2) && net.is_self_dual(), self_dual_policy) {
+        (true, SelfDualPolicy::On) => vec![true],
+        (true, SelfDualPolicy::Auto) => vec![true, false],
+        _ => vec![false],
+    };
+
     let t0 = Instant::now();
     let (status, maybe_net, results) = if let Some(sched) = sched_opt {
-        let items: Vec<LnsWorkItem> = windows
-            .iter()
-            .enumerate()
-            .map(|(idx, geom)| LnsWorkItem {
-                orig_index: idx,
-                geom: geom.clone(),
-                extra_layers: 0,
-                self_dual: false,
-                seed: cfg.seed.wrapping_add(idx as u64 * 0x9E37_79B9),
-                priority_hint: estimate_window_difficulty(&net, geom, 0),
-            })
-            .collect();
+        let mut items: Vec<LnsWorkItem> = Vec::new();
+        for &sd in &sd_modes {
+            for geom in &windows {
+                let idx = items.len();
+                items.push(LnsWorkItem {
+                    orig_index: idx,
+                    geom: geom.clone(),
+                    extra_layers: 0,
+                    self_dual: sd,
+                    seed: cfg.seed.wrapping_add(idx as u64 * 0x9E37_79B9),
+                    priority_hint: estimate_window_difficulty(&net, geom, 0)
+                        + if sd { 1 << 20 } else { 0 },
+                });
+            }
+        }
         if sched == SchedMode::SplitCcd {
             // Heterogeneous split-ccd: CCD1 (high-clock) runs SWAR evolver continuously,
             // pushing deduplicated fresh valid networks into CCD0's live LNS queue.
@@ -1162,24 +1207,44 @@ fn cmd_lns(args: &[String]) {
     let timeout = results.iter().filter(|r| r.status == LnsStatus::Timeout).count();
     let skipped = results.iter().filter(|r| r.status == LnsStatus::Skipped).count();
     println!(
-        "lns({geom_name}/{mode_name}) status={status:?} windows={}/{} unsat={} timeout={} skipped={} elapsed={:.2}s",
+        "lns({geom_name}/{mode_name}) status={status:?} windows={} unsat={} timeout={} skipped={} elapsed={:.2}s",
         results.len(),
-        windows.len(),
         unsat,
         timeout,
         skipped,
         elapsed
     );
+    if results.len() <= 32 {
+        for (i, r) in results.iter().enumerate() {
+            println!(
+                "  win[{i:02}]: status={:?} k={} aw={} O(P)={} failPS={} rounds={} clauses={} ms={:.1}",
+                r.status,
+                r.window_k,
+                r.active_wires,
+                r.op_size,
+                r.failing_ps_count,
+                r.telemetry.cegar_rounds,
+                r.telemetry.clauses,
+                r.telemetry.total_solve_ms
+            );
+        }
+    }
     if let Some(ref best) = maybe_net {
-        let vr = verify_exhaustive_swar(best);
-        assert!(vr.valid, "internal error: lns returned invalid network");
+        let rep = sortnet::marathon::verify_record_double(best);
+        assert!(
+            rep.valid,
+            "internal error: lns returned invalid network ({:?})",
+            rep.error
+        );
         println!(
-            "RESULT: n={} size={}->{} depth={}->{} swar=PASS",
+            "RESULT: n={} size={}->{} depth={}->{} swar=PASS ({:.1}ms) scalar=PASS ({:.1}ms)",
             best.n,
             net.size(),
             best.size(),
             net.depth(),
-            best.depth()
+            best.depth(),
+            rep.swar_ms,
+            rep.scalar_ms
         );
         if let Some(path) = out_path {
             write_network(&path, best);

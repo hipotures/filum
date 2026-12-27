@@ -39,7 +39,9 @@ use crate::sat_common::{
     propagate_fixed_u32, select_diverse_vectors,
 };
 use crate::topology::{CpuTopology, SchedMode, ScopedAffinity, pin_current_thread_to_cpu};
-use crate::verifier::{collect_failing_inputs_diverse, verify_exhaustive_swar_comparators};
+use crate::verifier::{
+    collect_failing_inputs_diverse, verify_exhaustive_scalar, verify_exhaustive_swar_comparators,
+};
 
 /// Geometry of the extracted window `M` inside `P o M o S`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +72,13 @@ pub enum LnsMode {
     NeutralJump,
     /// Synthesize a valid replacement `M'` of size `<= k` using at most `max_layers` parallel layers.
     ReduceDepth { max_layers: usize },
+    /// Reverse-direction depth compression: synthesize a valid replacement `M'` using at most
+    /// `max_layers` parallel layers with comparator budget `<= k + target_delta` (e.g. `4L -> 3L`
+    /// with `target_delta = 0` or `+1` to turn `N20L91D12` into `N20L92D11`).
+    CompressDepth {
+        max_layers: usize,
+        target_delta: isize,
+    },
 }
 
 /// SAT encoding style for the middle window `M'`.
@@ -366,6 +375,13 @@ fn extract_window(
         }
         LnsMode::NeutralJump => window_k,
         LnsMode::ReduceDepth { .. } => window_k,
+        LnsMode::CompressDepth { target_delta, .. } => {
+            let tk = (window_k as isize) + target_delta;
+            if tk < 0 {
+                return None;
+            }
+            tk as usize
+        }
     };
 
     // Determine active wires for mutable segments (close under wire reversal if `self_dual_req`).
@@ -419,7 +435,9 @@ fn extract_window(
         || match (cfg.encoding, cfg.mode) {
             (WindowEncoding::Slot, _) => false,
             (WindowEncoding::Layer, _) => true,
-            (WindowEncoding::Auto, LnsMode::ReduceDepth { .. }) => true,
+            (WindowEncoding::Auto, LnsMode::ReduceDepth { .. } | LnsMode::CompressDepth { .. }) => {
+                true
+            }
             (WindowEncoding::Auto, _) => default_layer_form,
         };
 
@@ -472,7 +490,9 @@ fn extract_window(
 
     if use_layer_form && runs.len() == 1 && runs[0].0 {
         let num_layers = match cfg.mode {
-            LnsMode::ReduceDepth { max_layers } => max_layers,
+            LnsMode::ReduceDepth { max_layers } | LnsMode::CompressDepth { max_layers, .. } => {
+                max_layers
+            }
             _ => orig_layer_count.saturating_add(extra_layers),
         };
         if num_layers == 0 {
@@ -498,7 +518,12 @@ fn extract_window(
             if *is_mut {
                 if use_layer_form {
                     let base_l = compute_depth(n, comps).max(1);
-                    let bonus = if Some(idx) == largest_mut_idx && !matches!(cfg.mode, LnsMode::ReduceDepth { .. }) {
+                    let bonus = if Some(idx) == largest_mut_idx
+                        && !matches!(
+                            cfg.mode,
+                            LnsMode::ReduceDepth { .. } | LnsMode::CompressDepth { .. }
+                        )
+                    {
                         extra_layers
                     } else {
                         0
@@ -1643,6 +1668,21 @@ pub fn optimize_window_with_selector(
                                     found_net = Some(candidate);
                                     final_status = LnsStatus::Improved;
                                     break;
+                                }
+                            }
+                            LnsMode::CompressDepth { target_delta, .. } => {
+                                let max_allowed =
+                                    ((old_size as isize) + target_delta).max(0) as usize;
+                                if (new_depth < old_depth && new_size <= max_allowed)
+                                    || (new_depth <= old_depth && new_size < old_size)
+                                {
+                                    // Mandatory standalone scalar 2^N verification alongside SWAR!
+                                    let pairs = candidate.as_pairs();
+                                    if verify_exhaustive_scalar(candidate.n, &pairs).is_ok() {
+                                        found_net = Some(candidate);
+                                        final_status = LnsStatus::Improved;
+                                        break;
+                                    }
                                 }
                             }
                             LnsMode::NeutralJump => {
