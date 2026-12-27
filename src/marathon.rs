@@ -3,19 +3,20 @@
 //! Architecture:
 //! - **CCD1 (high-clock physical cores):** Continuously runs alternating SWAR
 //!   `sorter_hunter_walk_with_control` and `early_layer_ruin_recreate_with_control` bursts,
-//!   deduplicating distinct valid networks by early-layer `O(P)` signature + canonical dual hash
-//!   and pushing them into a bounded [`BasinQueue`]. Whenever CCD0 finds a strictly better network
-//!   or neutral jump, it is fed back as a fresh elite seed for CCD1.
+//!   deduplicating distinct valid networks into a bounded 4D [`MapElitesArchive`] (descriptor:
+//!   `log2|O(P3)|`, layer fill variance `fill_var`, 3-wire motif entropy `H3`, and reflection
+//!   defect `flat_u`). Whenever CCD0 finds a strictly better network or verified neutral jump, it
+//!   is fed back into the archive and CCD1 escape seeds.
 //! - **CCD0 (largest L3 / 3D V-Cache physical cores):** Continuously runs `N×1T` pinned
-//!   incremental CEGAR SAT-LNS workers (`3L`/`4L` Layer-encoded LPT windows; for even `N` under
-//!   `auto`, schedules both `self_dual=true` fast sweeps and `self_dual=false` asymmetric sweeps;
-//!   for odd `N`, always `self_dual=false`), pulling fresh distinct basins directly from the
-//!   bounded queue with zero barrier idle time.
+//!   incremental CEGAR SAT-LNS workers (`3L`/`4L` Layer-encoded LPT windows, supporting both
+//!   `ReduceSize` and reverse-direction `CompressDepth` `4L->3L` with `δ=0|+1` plus external
+//!   Knuth TAOCP 5.3.4 Ex. 16 `{S_π}` suffix orbit expansion), pulling under-swept / fertile
+//!   cells from the 4D MAP-Elites archive with single-flight `basins_consumed` accounting.
 //! - **Coordinator thread:** Performs mandatory **double `2^N` verification** (SWAR + standalone
-//!   scalar) on every candidate improvement before updating `best` or writing crash-safe atomic
-//!   checkpoints (JSON + human-readable comparator list + scalar proof summary) into `out_dir`,
-//!   honors `.a2/pause` and `.a2/stop` (exit code `75`), and flushes live Visualis v1 telemetry
-//!   every 2–5 seconds.
+//!   scalar) on every candidate improvement or neutral jump before updating `best` or writing
+//!   crash-safe atomic checkpoints, runs the automatic `N=20 -> N=19` single-wire projection
+//!   watcher into `records_dir`, honors `.a2/pause` and `.a2/stop` (exit code `75`), and flushes
+//!   live Visualis v1 telemetry every 2–5 seconds.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use nodus::PinMode;
 
+use crate::baselines::load_baselines_dir;
 use crate::cegar_select::CegarSelector;
 use crate::evolver::{
     EvolverConfig, NetworkSink, early_layer_ruin_recreate_with_control,
@@ -35,7 +37,7 @@ use crate::lns_sat::{
     LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry, estimate_window_difficulty,
     generate_layer_windows, optimize_window_with_selector,
 };
-use crate::network::Network;
+use crate::network::{Comparator, MAX_SWAR_N, Network, SWAR_BASIS};
 use crate::telemetry::{
     A2_EXIT_STOPPED, A2Control, A2Runtime, ConfigRow, EventRow, MarathonEvolverSample,
     MarathonProgressPoint, MarathonWindowSample, MeasurementStatus, ScoreboardRow,
@@ -76,6 +78,18 @@ impl SelfDualPolicy {
     }
 }
 
+/// Optimization objective for a continuous `split-ccd` marathon session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MarathonMode {
+    /// Reduce comparator count while preserving `depth <= target_depth`.
+    #[default]
+    ReduceSize,
+    /// Reverse-direction depth compression (e.g. `4L -> 3L`, `δ = 0 | +1`).
+    /// Accepts strict depth drops with `size <= base_size + target_delta`, or size drops at
+    /// equal/lower depth once within budget.
+    CompressDepth { target_delta: isize },
+}
+
 /// One target network tracked in a marathon session.
 #[derive(Clone, Debug)]
 pub struct MarathonTarget {
@@ -89,9 +103,11 @@ pub struct MarathonTarget {
 #[derive(Clone, Debug)]
 pub struct MarathonConfig {
     pub targets: Vec<MarathonTarget>,
+    pub mode: MarathonMode,
     pub secs: u64,
     pub rotate_secs: u64,
     pub out_dir: PathBuf,
+    pub records_dir: PathBuf,
     pub win_timeout_ms: u64,
     pub escape_slack: usize,
     pub self_dual: SelfDualPolicy,
@@ -101,6 +117,7 @@ pub struct MarathonConfig {
     pub seed: u64,
     pub layer_spans: Vec<usize>,
     pub max_window_k: usize,
+    pub knuth_orbit: usize,
     pub evolver_burst_secs: f64,
     pub ccd0_workers: usize,
     pub ccd1_workers: usize,
@@ -118,7 +135,12 @@ pub struct MarathonSummary {
     pub total_timeouts: u64,
     pub total_improved: u64,
     pub total_neutral: u64,
+    pub total_knuth_attempts: u64,
+    pub total_knuth_hits: u64,
     pub unique_basins_fed: u64,
+    pub map_elites_cells: usize,
+    pub map_elites_capacity: usize,
+    pub projection_hits: u64,
     pub total_evolver_moves: u64,
     pub records_found: u64,
 }
@@ -246,30 +268,421 @@ pub fn basin_signature(net: &Network) -> u64 {
     h ^ (h >> 31)
 }
 
-/// Bounded deduplicated FIFO/freshest-eviction queue connecting CCD1 -> CCD0.
-pub struct BasinQueue {
-    cap: usize,
-    inner: Mutex<BasinQueueInner>,
+/// 4D MAP-Elites structural descriptor (`< 0.5 ms`, 100% dual-invariant and intra-layer
+/// commutation-invariant).
+///
+/// Grid dimensions: `4 (log2|O(P3)|) × 4 (fill_var) × 3 (H3) × (2 even | 3 odd sym defect)`
+/// = `96` cells (even `N`) or `144` cells (odd `N`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapElitesDescriptor {
+    pub log2_op3: f64,
+    pub fill_var: f64,
+    pub h3: f64,
+    pub flat_u: usize,
+    pub bin_op3: u8,
+    pub bin_fill: u8,
+    pub bin_h3: u8,
+    pub bin_sym: u8,
+    pub cell_index: usize,
+    pub capacity: usize,
+}
+
+/// Returns total 4D MAP-Elites cell capacity (`96` for even `n`, `144` for odd `n`).
+#[inline]
+pub fn map_elites_capacity_for_n(n: usize) -> usize {
+    let sym_bins = if (n & 1) == 0 { 2 } else { 3 };
+    4 * 4 * 3 * sym_bins
+}
+
+/// Computes `log2|O(P3)|` exactly via connected-component factorization for every component
+/// with `|C| <= 12` (covering all `Q2`, `3-sorter`, `G8`, `m=6`, `m=9` motifs in `< 0.05 ms`),
+/// falling back to a fast deterministic dual-invariant SWAR sample for rare `|C| > 12` components.
+fn fast_log2_op3(n: usize, l012: &[Vec<Comparator>]) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    if n > MAX_SWAR_N {
+        return n as f64;
+    }
+
+    let mut parent = [0u8; MAX_SWAR_N];
+    for (w, p) in parent[..n].iter_mut().enumerate() {
+        *p = w as u8;
+    }
+    let find = |p: &mut [u8; MAX_SWAR_N], mut x: usize| -> usize {
+        while p[x] as usize != x {
+            let g = p[p[x] as usize];
+            p[x] = g;
+            x = g as usize;
+        }
+        x
+    };
+
+    let mut p3_comps: Vec<Comparator> = Vec::with_capacity(32);
+    for layer in l012 {
+        for &c in layer {
+            p3_comps.push(c);
+            let ra = find(&mut parent, c.i as usize);
+            let rb = find(&mut parent, c.j as usize);
+            if ra != rb {
+                parent[rb] = ra as u8;
+            }
+        }
+    }
+
+    let mut comp_wires: Vec<Vec<usize>> = Vec::with_capacity(8);
+    let mut root_to_cid = [usize::MAX; MAX_SWAR_N];
+    for w in 0..n {
+        let r = find(&mut parent, w);
+        if root_to_cid[r] == usize::MAX {
+            root_to_cid[r] = comp_wires.len();
+            comp_wires.push(Vec::new());
+        }
+        comp_wires[root_to_cid[r]].push(w);
+    }
+
+    let mut wire_local = [0u8; MAX_SWAR_N];
+    for wires in &comp_wires {
+        for (li, &w) in wires.iter().enumerate() {
+            wire_local[w] = li as u8;
+        }
+    }
+    let mut comp_gates: Vec<Vec<Comparator>> = vec![Vec::new(); comp_wires.len()];
+    for &c in &p3_comps {
+        let cid = root_to_cid[find(&mut parent, c.i as usize)];
+        comp_gates[cid].push(Comparator::new(
+            wire_local[c.i as usize],
+            wire_local[c.j as usize],
+        ));
+    }
+
+    let mut log2_total = 0.0f64;
+    let mut local_wires = [0u64; MAX_SWAR_N];
+    let mut base_wires = [0u64; MAX_SWAR_N];
+    let mut out_buf = [0u32; 64];
+
+    for (cid, wires) in comp_wires.iter().enumerate() {
+        let k = wires.len();
+        if k == 0 {
+            continue;
+        }
+        if k == 1 {
+            log2_total += 1.0;
+            continue;
+        }
+        let gates = &comp_gates[cid];
+        if k <= 12 {
+            // Exact dense bitset (max 2^12 = 4096 bits = 64 u64 words on stack).
+            let mut bits = [0u64; 64];
+            let chunks = if k >= 6 { 1usize << (k - 6) } else { 1 };
+            let lanes = if k >= 6 { 64usize } else { 1usize << k };
+            let basis_n = k.min(6);
+            for ch in 0..chunks {
+                for (w, &basis) in SWAR_BASIS[..basis_n].iter().enumerate() {
+                    local_wires[w] = basis;
+                }
+                if k > 6 {
+                    for (w, slot) in local_wires[6..k].iter_mut().enumerate() {
+                        *slot = 0u64.wrapping_sub(((ch >> w) & 1) as u64);
+                    }
+                }
+                for &g in gates {
+                    g.apply_swar(&mut local_wires);
+                }
+                out_buf.fill(0);
+                for (w, &wb) in local_wires[..k].iter().enumerate() {
+                    let mut b = wb;
+                    if lanes < 64 {
+                        b &= (1u64 << lanes) - 1;
+                    }
+                    let mask = 1u32 << w;
+                    while b != 0 {
+                        let lane = b.trailing_zeros() as usize;
+                        out_buf[lane] |= mask;
+                        b &= b - 1;
+                    }
+                }
+                for &v in &out_buf[..lanes] {
+                    bits[(v as usize) >> 6] |= 1u64 << (v & 63);
+                }
+            }
+            let exact_cnt: u32 = bits.iter().map(|w| w.count_ones()).sum();
+            log2_total += (exact_cnt.max(1) as f64).log2();
+        } else {
+            // Deterministic dual-closed 1024-vector SWAR proxy for giant components (|C| > 12).
+            let mut seen = HashSet::with_capacity(512);
+            let mask_k = if k >= 32 { !0u32 } else { (1u32 << k) - 1 };
+            for ch in 0..8u64 {
+                let mut z = ch.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                for slot in base_wires[..k].iter_mut() {
+                    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut x = z;
+                    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    *slot = x ^ (x >> 31);
+                }
+                for pass in 0..2u8 {
+                    if pass == 0 {
+                        local_wires[..k].copy_from_slice(&base_wires[..k]);
+                    } else {
+                        for w in 0..k {
+                            local_wires[w] = !base_wires[k - 1 - w];
+                        }
+                    }
+                    for &g in gates {
+                        g.apply_swar(&mut local_wires);
+                    }
+                    out_buf.fill(0);
+                    for (w, &wb) in local_wires[..k].iter().enumerate() {
+                        let mut b = wb;
+                        let mask = 1u32 << w;
+                        while b != 0 {
+                            let lane = b.trailing_zeros() as usize;
+                            out_buf[lane] |= mask;
+                            b &= b - 1;
+                        }
+                    }
+                    for &v in &out_buf {
+                        seen.insert(v & mask_k);
+                    }
+                }
+            }
+            let sample_uniq = seen.len().max(1) as f64;
+            let ratio = sample_uniq / 1024.0;
+            let est_log = sample_uniq.log2() + (k as f64 - 10.0) * (0.45 * ratio.max(0.1)).min(0.65);
+            log2_total += est_log.max(1.0);
+        }
+    }
+    log2_total
+}
+
+/// Computes the fast (`< 0.5 ms`), deterministic, dual-invariant 4D MAP-Elites descriptor for `net`.
+pub fn compute_map_elites_descriptor(net: &Network) -> MapElitesDescriptor {
+    let n = net.n;
+    let canon = net.canonical_form_with_dual();
+    let layers = canon.layers();
+
+    // 1. Exact/proxy log2|O(P3)| over the first 3 ASAP layers.
+    let l012_end = layers.len().min(3);
+    let log2_op3 = fast_log2_op3(n, &layers[..l012_end]);
+    let bin_op3: u8 = if n >= 17 {
+        if log2_op3 < 10.7 {
+            0
+        } else if log2_op3 < 11.2 {
+            1
+        } else if log2_op3 < 11.6 {
+            2
+        } else {
+            3
+        }
+    } else {
+        let ratio = log2_op3 / (n.max(1) as f64);
+        if ratio < 0.52 {
+            0
+        } else if ratio < 0.58 {
+            1
+        } else if ratio < 0.64 {
+            2
+        } else {
+            3
+        }
+    };
+
+    // 2. Population variance of ASAP layer sizes.
+    let fill_var = if layers.is_empty() {
+        0.0
+    } else {
+        let mean = layers.iter().map(Vec::len).sum::<usize>() as f64 / (layers.len() as f64);
+        layers
+            .iter()
+            .map(|l| {
+                let d = l.len() as f64 - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (layers.len() as f64)
+    };
+    let bin_fill: u8 = if fill_var < 0.8 {
+        0
+    } else if fill_var < 1.4 {
+        1
+    } else if fill_var < 2.0 {
+        2
+    } else {
+        3
+    };
+
+    // 3. 3-wire adjacent-layer interaction motif entropy H3 (bits), zero HashMap overhead.
+    let mut triples: Vec<u32> = Vec::with_capacity(canon.size() * 2);
+    for pair in layers.windows(2) {
+        for &g1 in &pair[0] {
+            for &g2 in &pair[1] {
+                if g1 == g2 {
+                    continue;
+                }
+                let shared = g1.i == g2.i || g1.i == g2.j || g1.j == g2.i || g1.j == g2.j;
+                if !shared {
+                    continue;
+                }
+                let mut w = [g1.i, g1.j, g2.i, g2.j];
+                w.sort_unstable();
+                // Extract the 3 distinct wires in ascending order.
+                let (a, b, c) = if w[0] == w[1] {
+                    (w[0], w[2], w[3])
+                } else if w[1] == w[2] {
+                    (w[0], w[1], w[3])
+                } else {
+                    (w[0], w[1], w[2])
+                };
+                triples.push(((a as u32) << 16) | ((b as u32) << 8) | (c as u32));
+            }
+        }
+    }
+    let h3 = if triples.is_empty() {
+        0.0
+    } else {
+        triples.sort_unstable();
+        let total = triples.len() as f64;
+        let mut ent = 0.0f64;
+        let mut run = 1usize;
+        for i in 1..=triples.len() {
+            if i < triples.len() && triples[i] == triples[i - 1] {
+                run += 1;
+            } else {
+                let p = (run as f64) / total;
+                ent -= p * p.log2();
+                run = 1;
+            }
+        }
+        ent
+    };
+    let bin_h3: u8 = if n >= 17 {
+        if h3 < 6.55 {
+            0
+        } else if h3 < 6.80 {
+            1
+        } else {
+            2
+        }
+    } else if h3 < 2.5 {
+        0
+    } else if h3 < 4.0 {
+        1
+    } else {
+        2
+    };
+
+    // 4. Flat reflection-symmetry defect `flat_u` (unmatched comparators under mirror).
+    let mut keys: Vec<u16> = Vec::with_capacity(canon.size());
+    let mut flat_u = 0usize;
+    if !canon.comparators.is_empty() {
+        for &c in &canon.comparators {
+            keys.push(((c.i as u16) << 8) | (c.j as u16));
+        }
+        keys.sort_unstable();
+        let mut dual_keys: Vec<u16> = canon
+            .comparators
+            .iter()
+            .map(|c| {
+                let d = c.reverse_wires(n);
+                ((d.i as u16) << 8) | (d.j as u16)
+            })
+            .collect();
+        dual_keys.sort_unstable();
+        let (mut i, mut j) = (0usize, 0usize);
+        let mut matched = 0usize;
+        while i < keys.len() && j < dual_keys.len() {
+            if keys[i] == dual_keys[j] {
+                matched += 1;
+                i += 1;
+                j += 1;
+            } else if keys[i] < dual_keys[j] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        flat_u = canon.size() - matched;
+    }
+
+    let (sym_bins, bin_sym) = if (n & 1) == 0 {
+        let is_sd = flat_u == 0 && canon.is_self_dual();
+        (2usize, if is_sd { 0u8 } else { 1u8 })
+    } else if flat_u <= 20 {
+        (3usize, 0u8)
+    } else if flat_u <= 32 {
+        (3usize, 1u8)
+    } else {
+        (3usize, 2u8)
+    };
+
+    let capacity = 4 * 4 * 3 * sym_bins;
+    let cell_index =
+        (((bin_op3 as usize * 4) + bin_fill as usize) * 3 + bin_h3 as usize) * sym_bins
+            + bin_sym as usize;
+
+    MapElitesDescriptor {
+        log2_op3,
+        fill_var,
+        h3,
+        flat_u,
+        bin_op3,
+        bin_fill,
+        bin_h3,
+        bin_sym,
+        cell_index,
+        capacity,
+    }
+}
+
+struct MapElitesCell {
+    elite: Network,
+    signature: u64,
+    descriptor: MapElitesDescriptor,
+    /// Primary fitness `(size, depth)`.
+    score_primary: (usize, usize),
+    /// Tie-breaker: lower `log2|O(P3)|` implies faster early compression.
+    tie_op3: f64,
+    sweeps: u64,
+    fertility: u64,
+    dirty: bool,
+    inserted_seq: u64,
+    last_swept_seq: u64,
+}
+
+/// Compact 4D MAP-Elites Quality-Diversity archive connecting CCD1 evolver and CCD0 neutral
+/// jumps to CCD0 SAT-LNS workers (`96` cells for even `N`, `144` cells for odd `N`).
+///
+/// Prioritizes under-swept / high-fertility cells (including verified neutral jumps) while
+/// preserving exact single-flight `basins_consumed` accounting.
+pub struct MapElitesArchive {
+    capacity: usize,
+    inner: Mutex<MapElitesInner>,
     unique_fed: AtomicU64,
     consumed: AtomicU64,
 }
 
-struct BasinQueueInner {
-    queue: VecDeque<Network>,
+struct MapElitesInner {
+    cells: Vec<Option<MapElitesCell>>,
     seen: HashSet<u64>,
     early_prefixes: HashSet<u64>,
     max_seen: usize,
+    insert_seq: u64,
+    sweep_seq: u64,
 }
 
-impl BasinQueue {
-    pub fn new(cap: usize) -> Self {
+impl MapElitesArchive {
+    pub fn new(n: usize) -> Self {
+        let capacity = map_elites_capacity_for_n(n);
         Self {
-            cap: cap.max(1),
-            inner: Mutex::new(BasinQueueInner {
-                queue: VecDeque::with_capacity(cap.max(1)),
+            capacity,
+            inner: Mutex::new(MapElitesInner {
+                cells: (0..capacity).map(|_| None).collect(),
                 seen: HashSet::new(),
                 early_prefixes: HashSet::new(),
                 max_seen: 250_000,
+                insert_seq: 0,
+                sweep_seq: 0,
             }),
             unique_fed: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
@@ -277,35 +690,64 @@ impl BasinQueue {
     }
 
     #[inline]
-    pub fn cap(&self) -> usize {
-        self.cap
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
-    /// Resets queued basins and dedup table (used when rotating targets or landing a new record).
+    /// Resets archive cells and dedup table with a fresh seed (used on target switch or new record).
     pub fn reset_with_seed(&self, seed: &Network) {
         let sig = basin_signature(seed);
         let pfx = early_prefix_signature(seed);
+        let desc = compute_map_elites_descriptor(seed);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue.clear();
+        for c in &mut g.cells {
+            *c = None;
+        }
         g.seen.clear();
         g.early_prefixes.clear();
         g.seen.insert(sig);
         g.early_prefixes.insert(pfx);
-        g.queue.push_back(seed.clone());
+        g.insert_seq += 1;
+        let idx = desc.cell_index.min(self.capacity.saturating_sub(1));
+        g.cells[idx] = Some(MapElitesCell {
+            score_primary: (seed.size(), seed.depth()),
+            elite: seed.clone(),
+            signature: sig,
+            descriptor: desc,
+            tie_op3: desc.log2_op3,
+            sweeps: 0,
+            fertility: 1,
+            dirty: true,
+            inserted_seq: g.insert_seq,
+            last_swept_seq: 0,
+        });
         self.unique_fed.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Attempts to insert a genuinely distinct network (computes `basin_signature` lock-free).
-    ///
-    /// When the bounded queue is full, drops the oldest entry so CCD0 always pulls the freshest
-    /// basins without unbounded memory growth during multi-hour runs.
+    /// Inserts a distinct CCD1 discovery into its 4D MAP-Elites cell (lock-free descriptor/hashing).
     pub fn push_distinct(&self, net: Network) -> bool {
+        self.push_distinct_with_origin(net, false)
+    }
+
+    /// Inserts a double-verified CCD0 neutral jump with boosted fertility & dirty priority.
+    pub fn push_neutral(&self, net: Network) -> bool {
+        self.push_distinct_with_origin(net, true)
+    }
+
+    fn push_distinct_with_origin(&self, net: Network, is_neutral: bool) -> bool {
         let sig = basin_signature(&net);
         let pfx = early_prefix_signature(&net);
+        let desc = compute_map_elites_descriptor(&net);
+        let idx = desc.cell_index.min(self.capacity.saturating_sub(1));
+        let score = (net.size(), net.depth());
+
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.seen.len() >= g.max_seen {
-            // Keep memory strictly bounded on multi-hour runs while preserving active items.
-            let active: Vec<u64> = g.queue.iter().map(basin_signature).collect();
+            let active: Vec<u64> = g
+                .cells
+                .iter()
+                .filter_map(|c| c.as_ref().map(|e| e.signature))
+                .collect();
             g.seen.clear();
             for s in active {
                 g.seen.insert(s);
@@ -317,30 +759,120 @@ impl BasinQueue {
         if g.early_prefixes.len() < 100_000 {
             g.early_prefixes.insert(pfx);
         }
-        if g.queue.len() >= self.cap {
-            g.queue.pop_front();
+
+        g.insert_seq += 1;
+        let seq = g.insert_seq;
+        let fert_add = if is_neutral { 2 } else { 1 };
+        let replaced = match g.cells[idx].as_mut() {
+            None => {
+                g.cells[idx] = Some(MapElitesCell {
+                    elite: net,
+                    signature: sig,
+                    descriptor: desc,
+                    score_primary: score,
+                    tie_op3: desc.log2_op3,
+                    sweeps: 0,
+                    fertility: fert_add,
+                    dirty: true,
+                    inserted_seq: seq,
+                    last_swept_seq: 0,
+                });
+                true
+            }
+            Some(inc) => {
+                let strictly_better = score < inc.score_primary;
+                let better_tie = score == inc.score_primary && desc.log2_op3 < inc.tie_op3 - 1e-4;
+                let refresh_swept = score == inc.score_primary && (is_neutral || inc.sweeps > 0);
+                if strictly_better || better_tie || refresh_swept {
+                    inc.elite = net;
+                    inc.signature = sig;
+                    inc.descriptor = desc;
+                    inc.score_primary = score;
+                    inc.tie_op3 = desc.log2_op3;
+                    inc.fertility = inc.fertility.saturating_add(fert_add);
+                    inc.dirty = true;
+                    inc.inserted_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if replaced {
+            self.unique_fed.fetch_add(1, Ordering::Relaxed);
         }
-        g.queue.push_back(net);
-        self.unique_fed.fetch_add(1, Ordering::Relaxed);
-        true
+        replaced
     }
 
-    /// Pops the freshest distinct basin (`LIFO` so CCD0 immediately attacks newly discovered diversity).
-    pub fn pop_freshest(&self) -> Option<Network> {
+    /// Selects the highest-priority cell for CCD0 sweeping:
+    /// 1. Unswept/dirty cells first (preferring higher fertility / neutral jumps, then better
+    ///    `(size, depth)`, lower `log2|O(P3)|`, newest insert).
+    /// 2. Otherwise least-swept cell round-robin (oldest `last_swept_seq` tie-break).
+    ///
+    /// Increments both the cell's `sweeps` counter and exact global `basins_consumed` by 1.
+    pub fn pop_next_basin(&self) -> Option<Network> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let item = g.queue.pop_back();
-        if item.is_some() {
-            self.consumed.fetch_add(1, Ordering::Relaxed);
+        let mut best_idx: Option<usize> = None;
+
+        for (idx, slot) in g.cells.iter().enumerate() {
+            let Some(cell) = slot.as_ref() else {
+                continue;
+            };
+            let take = match best_idx {
+                None => true,
+                Some(bidx) => {
+                    let best = g.cells[bidx].as_ref().unwrap();
+                    match (cell.dirty, best.dirty) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        (true, true) => {
+                            // Prefer never-swept empty cells, then higher fertility, better score, lower O(P3).
+                            (cell.sweeps == 0, cell.fertility, std::cmp::Reverse(cell.score_primary), (best.tie_op3 * 1000.0) as i64, cell.inserted_seq)
+                                > (best.sweeps == 0, best.fertility, std::cmp::Reverse(best.score_primary), (cell.tie_op3 * 1000.0) as i64, best.inserted_seq)
+                        }
+                        (false, false) => {
+                            // Least-swept round-robin across occupied cells.
+                            (cell.sweeps, cell.last_swept_seq, cell.score_primary)
+                                < (best.sweeps, best.last_swept_seq, best.score_primary)
+                        }
+                    }
+                }
+            };
+            if take {
+                best_idx = Some(idx);
+            }
         }
-        item
+
+        let bidx = best_idx?;
+        g.sweep_seq += 1;
+        let sw_seq = g.sweep_seq;
+        let cell = g.cells[bidx].as_mut()?;
+        cell.sweeps = cell.sweeps.saturating_add(1);
+        cell.dirty = false;
+        cell.last_swept_seq = sw_seq;
+        self.consumed.fetch_add(1, Ordering::Relaxed);
+        Some(cell.elite.clone())
     }
 
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).queue.len()
+    pub fn occupied_cells(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cells
+            .iter()
+            .filter(|c| c.is_some())
+            .count()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    pub fn dirty_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cells
+            .iter()
+            .filter(|c| c.as_ref().is_some_and(|e| e.dirty))
+            .count()
     }
 
     pub fn unique_fed(&self) -> u64 {
@@ -358,12 +890,164 @@ impl BasinQueue {
             .early_prefixes
             .len()
     }
+
+    /// Returns `(sweeps, fertility, dirty)` for `cell_index` if occupied.
+    pub fn cell_stats(&self, cell_index: usize) -> Option<(u64, u64, bool)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.cells
+            .get(cell_index)
+            .and_then(|c| c.as_ref())
+            .map(|c| (c.sweeps, c.fertility, c.dirty))
+    }
+
+    /// Returns the stored descriptor for `cell_index` if occupied.
+    pub fn cell_descriptor(&self, cell_index: usize) -> Option<MapElitesDescriptor> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.cells
+            .get(cell_index)
+            .and_then(|c| c.as_ref())
+            .map(|c| c.descriptor)
+    }
+}
+
+/// Verified single-wire deletion projection improvement (`N -> N-1`).
+#[derive(Clone, Debug)]
+pub struct WireProjectionHit {
+    pub wire: usize,
+    pub fixed_one: bool,
+    pub network: Network,
+    pub report: DoubleVerifyReport,
+    pub baseline_size: usize,
+    pub baseline_depth: usize,
+    pub checkpoint_paths: Option<(PathBuf, PathBuf, PathBuf)>,
+}
+
+/// Returns `true` iff `net` should trigger the automatic `N20 -> N19` single-wire projection watcher.
+///
+/// Triggers for any `N=20` network that is a new best, or satisfies `size <= 91 && depth <= 12`,
+/// or `size <= 92 && depth <= 11`.
+#[inline]
+pub fn should_run_n20_projection_watch(net: &Network, is_new_best: bool) -> bool {
+    net.n == 20
+        && (is_new_best
+            || (net.size() <= 91 && net.depth() <= 12)
+            || (net.size() <= 92 && net.depth() <= 11))
+}
+
+/// Loads `(size, depth)` baseline thresholds for `target_n` from `baselines_dir`
+/// (falls back to known Dec 2026 `N=19` thresholds `[(85, 12), (86, 11)]` when unavailable).
+pub fn load_projection_thresholds(baselines_dir: &Path, target_n: usize) -> Vec<(usize, usize)> {
+    if let Ok(entries) = load_baselines_dir(baselines_dir) {
+        let found: Vec<(usize, usize)> = entries
+            .iter()
+            .filter(|e| e.n == target_n)
+            .map(|e| (e.claimed_size, e.claimed_depth))
+            .collect();
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    if target_n == 19 {
+        vec![(85, 12), (86, 11)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Evaluates all `2 * source_net.n` single-wire deletions (`fix=0` and `fix=1`) with dead and
+/// redundant comparator pruning, compares each projected `(n-1)`-channel network against
+/// `thresholds` (`(baseline_size, baseline_depth)`), double-verifies (`verify_record_double`)
+/// every improvement, and atomically checkpoints verified hits to `records_dir` (when `Some`).
+pub fn check_single_wire_projections(
+    source_net: &Network,
+    thresholds: &[(usize, usize)],
+    records_dir: Option<&Path>,
+    target_prefix: &str,
+    elapsed_s: f64,
+) -> Vec<WireProjectionHit> {
+    if source_net.n < 2 || thresholds.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut seen_proj: HashSet<u64> = HashSet::new();
+
+    for wire in 0..source_net.n {
+        for fixed_one in [false, true] {
+            let raw = source_net.project_wire(wire, fixed_one);
+            let (proj, _) = raw.prune_redundant();
+            let s = proj.size();
+            let d = proj.depth();
+
+            let matched_baseline = thresholds.iter().copied().find(|&(bs, bd)| {
+                (d == bd && s < bs) || (d < bd && s <= bs)
+            });
+            let Some((bs, bd)) = matched_baseline else {
+                continue;
+            };
+            let fp = proj.dual_canonical_fingerprint();
+            if !seen_proj.insert(fp) {
+                continue;
+            }
+            let report = verify_record_double(&proj);
+            if !report.valid {
+                continue;
+            }
+            let ckpt_paths = records_dir.and_then(|dir| {
+                let target_id = format!(
+                    "{target_prefix}_proj_w{wire}_c{}",
+                    u8::from(fixed_one)
+                );
+                let target = MarathonTarget {
+                    id: target_id,
+                    published_size: bs,
+                    published_depth: bd,
+                    initial_network: proj.clone(),
+                };
+                write_marathon_checkpoint(dir, &target, &proj, &report, elapsed_s, true).ok()
+            });
+            hits.push(WireProjectionHit {
+                wire,
+                fixed_one,
+                network: proj,
+                report,
+                baseline_size: bs,
+                baseline_depth: bd,
+                checkpoint_paths: ckpt_paths,
+            });
+        }
+    }
+    hits
 }
 
 /// Checks if `a` strictly improves over `b` (`size` first, then `depth`).
 #[inline]
 pub fn is_strict_improvement(a: &Network, b: &Network) -> bool {
     a.size() < b.size() || (a.size() == b.size() && a.depth() < b.depth())
+}
+
+/// Mode-aware marathon improvement check.
+///
+/// - `ReduceSize`: smaller size, or equal size with strictly smaller depth.
+/// - `CompressDepth { target_delta }`: requires `cand.size() <= base_size + target_delta`, and
+///   accepts strictly smaller depth OR equal depth with strictly smaller size.
+#[inline]
+pub fn is_marathon_improvement(
+    cand: &Network,
+    current_best: &Network,
+    mode: MarathonMode,
+    base_size: usize,
+) -> bool {
+    match mode {
+        MarathonMode::ReduceSize => is_strict_improvement(cand, current_best),
+        MarathonMode::CompressDepth { target_delta } => {
+            let max_allowed = ((base_size as isize) + target_delta).max(0) as usize;
+            if cand.size() > max_allowed {
+                return false;
+            }
+            cand.depth() < current_best.depth()
+                || (cand.depth() == current_best.depth() && cand.size() < current_best.size())
+        }
+    }
 }
 
 /// Formats a human-readable comparator list + standalone scalar `2^N` proof summary.
@@ -499,20 +1183,39 @@ fn estimate_window_k(layers: &[Vec<crate::network::Comparator>], geom: &WindowGe
     }
 }
 
-/// Builds prioritized LPT SAT-LNS window items for one basin network.
-///
-/// - For even `N` with [`SelfDualPolicy::Auto`], schedules BOTH `self_dual=true` (fast)
-///   and `self_dual=false` (asymmetric) sweeps so non-symmetric records are never missed.
-/// - For odd `N`, always forces `self_dual=false`.
-/// - When `max_window_k > 0`, skips asymmetric windows with `k > max_window_k` (and self-dual
-///   windows with `k > max_window_k + 8`, since self-dual symmetry halves orbit variables) so
-///   SAT workers do not burn wall time on chronically timing-out windows.
+/// Builds prioritized LPT SAT-LNS window items for one basin network (default `ReduceSize`).
 pub fn build_marathon_windows(
     net: &Network,
     layer_spans: &[usize],
     policy: SelfDualPolicy,
     base_seed: u64,
     max_window_k: usize,
+) -> Vec<ScheduledWindow> {
+    build_marathon_windows_for_mode(
+        net,
+        layer_spans,
+        policy,
+        base_seed,
+        max_window_k,
+        MarathonMode::ReduceSize,
+    )
+}
+
+/// Builds prioritized LPT SAT-LNS window items for one basin network and [`MarathonMode`].
+///
+/// - For even `N` with [`SelfDualPolicy::Auto`], schedules BOTH `self_dual=true` (fast)
+///   and `self_dual=false` (asymmetric) sweeps so non-symmetric records are never missed.
+/// - For odd `N`, always forces `self_dual=false`.
+/// - When `max_window_k > 0`, enforces `k <= max_window_k` strictly (no silent `+8` override).
+/// - In [`MarathonMode::CompressDepth`], prioritizes pigeonhole-feasible sparse middle waists
+///   (`k + target_delta <= max_layers * (active_w / 2)`).
+pub fn build_marathon_windows_for_mode(
+    net: &Network,
+    layer_spans: &[usize],
+    policy: SelfDualPolicy,
+    base_seed: u64,
+    max_window_k: usize,
+    mode: MarathonMode,
 ) -> Vec<ScheduledWindow> {
     let is_even = (net.n & 1) == 0;
     let is_sd_net = net.is_self_dual();
@@ -548,19 +1251,63 @@ pub fn build_marathon_windows(
             if span == 0 || span > net.depth() {
                 continue;
             }
+            if matches!(mode, MarathonMode::CompressDepth { .. }) && span < 2 {
+                continue;
+            }
             for geom in generate_layer_windows(net, span) {
                 let k = estimate_window_k(&layers, &geom);
                 if k > k_limit {
                     continue;
                 }
                 let mut priority = estimate_window_difficulty(net, &geom, 0);
-                // Prioritize fast self-dual sweeps slightly ahead of full asymmetric sweeps.
+                // Prioritize fast self-dual sweeps ahead of full asymmetric sweeps.
                 if sd {
                     priority = priority.saturating_add(1 << 20);
                 }
-                // Favor 3L slightly ahead of 4L for quicker UNSAT/hit feedback.
-                if span == 3 {
-                    priority = priority.saturating_add(1 << 16);
+                match mode {
+                    MarathonMode::ReduceSize => {
+                        // Favor 3L slightly ahead of 4L for quicker UNSAT/hit feedback.
+                        if span == 3 {
+                            priority = priority.saturating_add(1 << 16);
+                        }
+                    }
+                    MarathonMode::CompressDepth { target_delta } => {
+                        let max_layers = span - 1;
+                        let max_full_cap = max_layers * (net.n / 2);
+                        let req_k = ((k as isize) + target_delta).max(0) as usize;
+                        // Count active wires in this window for pigeonhole feasibility ranking.
+                        let mut w_mask = 0u64;
+                        if let WindowGeometry::LayerSlice {
+                            start_layer,
+                            num_layers,
+                        } = geom
+                        {
+                            let s = start_layer.min(layers.len());
+                            let e = s.saturating_add(num_layers).min(layers.len());
+                            for layer in &layers[s..e] {
+                                for &c in layer {
+                                    w_mask |= 1u64 << (c.i as usize);
+                                    w_mask |= 1u64 << (c.j as usize);
+                                }
+                            }
+                        }
+                        let active_w = (w_mask.count_ones() as usize).max(2);
+                        let own_cap = max_layers * (active_w / 2);
+                        if req_k <= own_cap {
+                            // Prime sparse waist: fits strictly inside its own active wires!
+                            priority = priority.saturating_add(1 << 24);
+                            let slack = own_cap.saturating_sub(req_k) as u64;
+                            priority = priority.saturating_add(slack * 2048);
+                        } else if req_k <= max_full_cap {
+                            priority = priority.saturating_add(1 << 18);
+                        }
+                        // Prefer 4L -> 3L compression first.
+                        if span == 4 {
+                            priority = priority.saturating_add(1 << 16);
+                        }
+                        // Slightly prefer smaller/sparser k on ties (e.g. L3..6, L4..7 k=26).
+                        priority = priority.saturating_add((64usize.saturating_sub(k.min(64)) as u64) * 512);
+                    }
                 }
                 out.push(ScheduledWindow {
                     geom,
@@ -574,7 +1321,7 @@ pub fn build_marathon_windows(
         }
     }
 
-    // Highest priority first (LPT + self-dual fast sweep first).
+    // Highest priority first (LPT / sparse-waist + self-dual fast sweep first).
     out.sort_by(|a, b| b.priority.cmp(&a.priority));
     out
 }
@@ -605,6 +1352,10 @@ struct WindowCompletion {
     cegar_rounds: usize,
     status: LnsStatus,
     self_dual: bool,
+    knuth_attempts: usize,
+    knuth_hit: bool,
+    /// Optional follow-up neutral jump discovered at current depth after a fast `CompressDepth` UNSAT.
+    neutral_followup: Option<Network>,
     candidate: Option<Network>,
 }
 
@@ -636,28 +1387,32 @@ struct SharedTargetControl {
     active_target_idx: AtomicU64,
     elite_seed: Mutex<Network>,
     escape_seeds: Mutex<VecDeque<Network>>,
-    queue: Arc<BasinQueue>,
+    queue: Arc<MapElitesArchive>,
     work_queue: Mutex<VecDeque<WindowWorkItem>>,
     /// Single-flight refill guard: prevents concurrent CCD0 workers from popping and
-    /// discarding distinct basins when `work_queue` runs dry.
+    /// discarding distinct archive cells when `work_queue` runs dry.
     refill_lock: Mutex<()>,
     stop_flag: Arc<AtomicBool>,
     pause_flag: AtomicBool,
     best_size: AtomicU64,
     best_depth: AtomicU64,
+    base_size: AtomicU64,
     max_depth: AtomicU64, // u64::MAX means no cap
 }
 
 impl SharedTargetControl {
+    #[allow(clippy::too_many_arguments)]
     fn switch_target(
         &self,
         new_idx: usize,
         seed: &Network,
+        base_size: usize,
         max_depth: Option<usize>,
         layer_spans: &[usize],
         policy: SelfDualPolicy,
         base_seed: u64,
         max_window_k: usize,
+        mode: MarathonMode,
     ) {
         let ep = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.active_target_idx
@@ -665,6 +1420,7 @@ impl SharedTargetControl {
         self.best_size.store(seed.size() as u64, Ordering::Release);
         self.best_depth
             .store(seed.depth() as u64, Ordering::Release);
+        self.base_size.store(base_size as u64, Ordering::Release);
         self.max_depth
             .store(max_depth.map_or(u64::MAX, |d| d as u64), Ordering::Release);
         *self.elite_seed.lock().unwrap_or_else(|e| e.into_inner()) = seed.clone();
@@ -675,7 +1431,14 @@ impl SharedTargetControl {
         self.queue.reset_with_seed(seed);
 
         let arc_net = Arc::new(seed.clone());
-        let wins = build_marathon_windows(seed, layer_spans, policy, base_seed ^ ep, max_window_k);
+        let wins = build_marathon_windows_for_mode(
+            seed,
+            layer_spans,
+            policy,
+            base_seed ^ ep,
+            max_window_k,
+            mode,
+        );
         let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
         wq.clear();
         for w in wins {
@@ -695,6 +1458,7 @@ impl SharedTargetControl {
         policy: SelfDualPolicy,
         seed_mix: u64,
         max_window_k: usize,
+        mode: MarathonMode,
     ) {
         let ep = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let idx = self.active_target_idx.load(Ordering::Acquire) as usize;
@@ -702,11 +1466,23 @@ impl SharedTargetControl {
             .store(new_best.size() as u64, Ordering::Release);
         self.best_depth
             .store(new_best.depth() as u64, Ordering::Release);
+        if matches!(mode, MarathonMode::CompressDepth { .. }) {
+            let cur_max = self.max_depth.load(Ordering::Acquire);
+            self.max_depth
+                .store(cur_max.min(new_best.depth() as u64), Ordering::Release);
+        }
         *self.elite_seed.lock().unwrap_or_else(|e| e.into_inner()) = new_best.clone();
         self.queue.reset_with_seed(new_best);
 
         let arc_net = Arc::new(new_best.clone());
-        let wins = build_marathon_windows(new_best, layer_spans, policy, seed_mix ^ ep, max_window_k);
+        let wins = build_marathon_windows_for_mode(
+            new_best,
+            layer_spans,
+            policy,
+            seed_mix ^ ep,
+            max_window_k,
+            mode,
+        );
         let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
         wq.clear();
         for w in wins {
@@ -726,7 +1502,7 @@ impl SharedTargetControl {
         }
         esc.push_back(net.clone());
         drop(esc);
-        self.queue.push_distinct(net.clone());
+        self.queue.push_neutral(net.clone());
     }
 
     fn next_window(
@@ -735,6 +1511,7 @@ impl SharedTargetControl {
         policy: SelfDualPolicy,
         seed_counter: &AtomicU64,
         max_window_k: usize,
+        mode: MarathonMode,
     ) -> Option<WindowWorkItem> {
         // Fast path: pop next window from active queue without contending on refill_lock.
         {
@@ -744,8 +1521,8 @@ impl SharedTargetControl {
             }
         }
 
-        // Single-flight refill path: only one worker pops from BasinQueue and populates
-        // work_queue, ensuring zero silently dropped basins and exact `basins_consumed`.
+        // Single-flight refill path: only one worker pulls a cell from MapElitesArchive and
+        // populates work_queue, ensuring exact single-flight `basins_consumed` accounting.
         let _refill_guard = self.refill_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut wq = self.work_queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -758,10 +1535,10 @@ impl SharedTargetControl {
         let target_idx = self.active_target_idx.load(Ordering::Acquire) as usize;
         let basin_net = self
             .queue
-            .pop_freshest()
+            .pop_next_basin()
             .unwrap_or_else(|| self.elite_seed.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let mix = seed_counter.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-        let wins = build_marathon_windows(&basin_net, layer_spans, policy, mix, max_window_k);
+        let wins = build_marathon_windows_for_mode(&basin_net, layer_spans, policy, mix, max_window_k, mode);
         if wins.is_empty() {
             return None;
         }
@@ -970,6 +1747,20 @@ pub fn run_split_ccd_marathon(
         })
         .collect();
 
+    let mode = cfg.mode;
+    let knuth_orbit = cfg.knuth_orbit;
+    let mode_label = match mode {
+        MarathonMode::ReduceSize => "reduce".to_string(),
+        MarathonMode::CompressDepth { target_delta } => {
+            if target_delta >= 0 {
+                format!("depth(δ+{target_delta})")
+            } else {
+                format!("depth(δ{target_delta})")
+            }
+        }
+    };
+    let n19_thresholds = load_projection_thresholds(Path::new("baselines"), 19);
+
     let mut active_idx = 0usize;
     let initial_best = states[active_idx].best.clone();
     let shared = Arc::new(SharedTargetControl {
@@ -977,27 +1768,30 @@ pub fn run_split_ccd_marathon(
         active_target_idx: AtomicU64::new(0),
         elite_seed: Mutex::new(initial_best.clone()),
         escape_seeds: Mutex::new(VecDeque::new()),
-        queue: Arc::new(BasinQueue::new(cfg.max_queue)),
+        queue: Arc::new(MapElitesArchive::new(initial_best.n)),
         work_queue: Mutex::new(VecDeque::new()),
         refill_lock: Mutex::new(()),
         stop_flag: Arc::new(AtomicBool::new(false)),
         pause_flag: AtomicBool::new(false),
         best_size: AtomicU64::new(initial_best.size() as u64),
         best_depth: AtomicU64::new(initial_best.depth() as u64),
+        base_size: AtomicU64::new(states[active_idx].target.published_size as u64),
         max_depth: AtomicU64::new(states[active_idx].target.published_depth as u64),
     });
     shared.switch_target(
         active_idx,
         &initial_best,
+        states[active_idx].target.published_size,
         Some(states[active_idx].target.published_depth),
         &layer_spans,
         cfg.self_dual,
         cfg.seed,
         max_window_k,
+        mode,
     );
 
     println!(
-        "marathon(split-ccd) START: targets=[{}] secs={} ccd_src={} ccd0={:?} ccd1={:?} total_workers={} quota={:?} win_timeout_ms={} layer_spans={:?} max_window_k={} escape_slack={} self_dual={} out_dir={} telemetry_secs={:.1}",
+        "marathon(split-ccd) START: mode={mode_label} targets=[{}] secs={} ccd_src={} ccd0={:?} ccd1={:?} total_workers={} quota={:?} win_timeout_ms={} layer_spans={:?} max_window_k={} knuth_orbit={} map_elites_cap={} escape_slack={} self_dual={} out_dir={} records_dir={} telemetry_secs={:.1}",
         cfg.targets
             .iter()
             .map(|t| t.id.as_str())
@@ -1012,9 +1806,12 @@ pub fn run_split_ccd_marathon(
         cfg.win_timeout_ms,
         layer_spans,
         max_window_k,
+        knuth_orbit,
+        shared.queue.capacity(),
         cfg.escape_slack,
         cfg.self_dual.as_str(),
         cfg.out_dir.display(),
+        cfg.records_dir.display(),
         cfg.telemetry_secs
     );
     if let Some(exp_dir) = telemetry.experiment_dir() {
@@ -1028,7 +1825,7 @@ pub fn run_split_ccd_marathon(
     telemetry.set_config(vec![
         ConfigRow {
             key: "mode".to_string(),
-            value: "split-ccd marathon".to_string(),
+            value: format!("split-ccd marathon ({mode_label})"),
         },
         ConfigRow {
             key: "targets".to_string(),
@@ -1084,6 +1881,14 @@ pub fn run_split_ccd_marathon(
             value: cfg.max_queue.to_string(),
         },
         ConfigRow {
+            key: "map_elites_capacity".to_string(),
+            value: shared.queue.capacity().to_string(),
+        },
+        ConfigRow {
+            key: "knuth_orbit".to_string(),
+            value: knuth_orbit.to_string(),
+        },
+        ConfigRow {
             key: "out_dir".to_string(),
             value: cfg.out_dir.display().to_string(),
         },
@@ -1107,7 +1912,9 @@ pub fn run_split_ccd_marathon(
         sat_improved: 0,
         neutral_jumps: 0,
         timeouts: 0,
-        queue_depth: shared.queue.len() as i64,
+        queue_depth: shared.queue.dirty_len() as i64,
+        map_elites_cells: shared.queue.occupied_cells() as i64,
+        map_elites_capacity: shared.queue.capacity() as i64,
     });
     telemetry.record_event(EventRow {
         time: t0_utc,
@@ -1156,12 +1963,20 @@ pub fn run_split_ccd_marathon(
             let target_idx = ev_shared.active_target_idx.load(Ordering::Acquire) as usize;
             let best_sz = ev_shared.best_size.load(Ordering::Acquire) as usize;
             let best_dp = ev_shared.best_depth.load(Ordering::Acquire) as usize;
+            let base_sz = ev_shared.base_size.load(Ordering::Acquire) as usize;
             let md_raw = ev_shared.max_depth.load(Ordering::Acquire);
             let max_depth = (md_raw != u64::MAX).then_some(md_raw as usize);
+            let archive_size_cap = match mode {
+                MarathonMode::ReduceSize => best_sz,
+                MarathonMode::CompressDepth { target_delta } => {
+                    ((base_sz as isize) + target_delta).max(0) as usize
+                }
+            };
             let elite = ev_shared.elite_seed.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
             // Decide burst mode BEFORE popping escape_seeds so ruin pops 1 seed instead of discarding 2.
-            let queue_high = ev_shared.queue.len() * 4 >= ev_shared.queue.cap() * 3;
+            let queue_high =
+                ev_shared.queue.dirty_len() * 4 >= ev_shared.queue.capacity() * 3;
             let use_ruin = if queue_high {
                 (burst_idx % 4) != 0
             } else {
@@ -1198,17 +2013,32 @@ pub fn run_split_ccd_marathon(
                 let cs = cand.size();
                 let cd = cand.depth();
                 let depth_ok = max_depth.is_none_or(|md| cd <= md);
-                if depth_ok && (cs < best_sz || (cs == best_sz && cd < best_dp)) {
+                let is_better = match mode {
+                    MarathonMode::ReduceSize => {
+                        depth_ok && (cs < best_sz || (cs == best_sz && cd < best_dp))
+                    }
+                    MarathonMode::CompressDepth { target_delta } => {
+                        let cap = ((base_sz as isize) + target_delta).max(0) as usize;
+                        cs <= cap && (cd < best_dp || (cd == best_dp && cs < best_sz))
+                    }
+                };
+                if is_better {
                     let mut slot = cand_sink.lock().unwrap_or_else(|e| e.into_inner());
                     let replace = match slot.as_ref() {
                         None => true,
-                        Some(prev) => is_strict_improvement(&cand, prev),
+                        Some(prev) => match mode {
+                            MarathonMode::ReduceSize => is_strict_improvement(&cand, prev),
+                            MarathonMode::CompressDepth { .. } => {
+                                cd < prev.depth()
+                                    || (cd == prev.depth() && cs < prev.size())
+                            }
+                        },
                     };
                     if replace {
                         *slot = Some(cand.clone());
                     }
                 }
-                if depth_ok && cs <= best_sz && queue_sink.push_distinct(cand) {
+                if depth_ok && cs <= archive_size_cap && queue_sink.push_distinct(cand) {
                     pushed_sink.fetch_add(1, Ordering::Relaxed);
                 }
             });
@@ -1355,7 +2185,7 @@ pub fn run_split_ccd_marathon(
                 if remaining_ms < 250 {
                     break;
                 }
-                let Some(item) = w_shared.next_window(&w_spans, w_policy, &w_seed_ctr, max_window_k) else {
+                let Some(item) = w_shared.next_window(&w_spans, w_policy, &w_seed_ctr, max_window_k, mode) else {
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 };
@@ -1365,9 +2195,49 @@ pub fn run_split_ccd_marathon(
                 let eff_timeout = w_timeout_ms.min(remaining_ms.max(250));
                 let md_raw = w_shared.max_depth.load(Ordering::Acquire);
                 let max_depth = (md_raw != u64::MAX).then_some(md_raw as usize);
+                let base_sz = w_shared.base_size.load(Ordering::Acquire) as usize;
+
+                let (lns_mode, use_warm_neutral) = match mode {
+                    MarathonMode::ReduceSize => (LnsMode::ReduceSize { target_drop: 1 }, true),
+                    MarathonMode::CompressDepth { target_delta } => {
+                        let max_total = ((base_sz as isize) + target_delta).max(0) as usize;
+                        let win_delta = (max_total as isize) - (item.basin.size() as isize);
+                        let span = match item.window.geom {
+                            WindowGeometry::LayerSlice { num_layers, .. } => num_layers,
+                            WindowGeometry::WireSubset {
+                                start_layer,
+                                end_layer,
+                                ..
+                            } => end_layer.saturating_sub(start_layer),
+                            WindowGeometry::ComparatorSlice { .. } => 4,
+                        };
+                        (
+                            LnsMode::CompressDepth {
+                                max_layers: span.saturating_sub(1).max(1),
+                                target_delta: win_delta,
+                            },
+                            false,
+                        )
+                    }
+                };
+
+                // Enable external Knuth TAOCP 5.3.4 Ex. 16 `{S_π}` multiplier on non-tail windows.
+                let has_suffix = match item.window.geom {
+                    WindowGeometry::LayerSlice {
+                        start_layer,
+                        num_layers,
+                    } => start_layer.saturating_add(num_layers) < item.basin.depth(),
+                    WindowGeometry::WireSubset { end_layer, .. } => {
+                        end_layer < item.basin.depth()
+                    }
+                    WindowGeometry::ComparatorSlice { start, len } => {
+                        start.saturating_add(len) < item.basin.size()
+                    }
+                };
+                let eff_knuth_orbit = if has_suffix { knuth_orbit } else { 0 };
 
                 let wcfg = LnsConfig {
-                    mode: LnsMode::ReduceSize { target_drop: 1 },
+                    mode: lns_mode,
                     encoding: WindowEncoding::Layer,
                     max_depth_limit: max_depth,
                     initial_seeds: 24,
@@ -1380,8 +2250,9 @@ pub fn run_split_ccd_marathon(
                     seed: item.window.seed,
                     solver_profile_id: tid,
                     adaptive_cutoff: true,
-                    warm_neutral_after_unsat_ms: Some(300),
+                    warm_neutral_after_unsat_ms: use_warm_neutral.then_some(300),
                     warm_neutral_budget_ms: 300,
+                    knuth_orbit_budget: eff_knuth_orbit,
                     ..Default::default()
                 };
                 let res = optimize_window_with_selector(
@@ -1392,6 +2263,56 @@ pub fn run_split_ccd_marathon(
                     item.window.self_dual,
                     &mut selector,
                 );
+
+                // In CompressDepth mode, follow fast UNSAT windows with a quick warm neutral jump
+                // at the current depth (3L subwindow) so the 4D MAP-Elites archive stays diverse.
+                let mut neutral_followup = None;
+                if matches!(mode, MarathonMode::CompressDepth { .. })
+                    && res.status == LnsStatus::Unsat
+                    && res.telemetry.total_solve_ms <= 500.0
+                    && remaining_ms >= 350
+                    && item.epoch == w_shared.epoch.load(Ordering::Acquire)
+                {
+                    if let WindowGeometry::LayerSlice {
+                        start_layer,
+                        num_layers,
+                    } = item.window.geom
+                    {
+                        let sub_geom = WindowGeometry::LayerSlice {
+                            start_layer,
+                            num_layers: num_layers.saturating_sub(1).max(2),
+                        };
+                        let n_budget = 280u64.min(remaining_ms.saturating_sub(50));
+                        let ncfg = LnsConfig {
+                            mode: LnsMode::NeutralJump,
+                            encoding: WindowEncoding::Layer,
+                            max_depth_limit: Some(item.basin.depth()),
+                            initial_seeds: 16,
+                            batch_size: 8,
+                            round_timeout_ms: n_budget,
+                            portfolio_threads: 1,
+                            portfolio_pin: PinMode::Off,
+                            portfolio_timeout_ms: n_budget,
+                            window_timeout_ms: n_budget,
+                            seed: item.window.seed ^ 0x4E45_5554_5241_4C01,
+                            solver_profile_id: tid,
+                            adaptive_cutoff: true,
+                            ..Default::default()
+                        };
+                        let nres = optimize_window_with_selector(
+                            &item.basin,
+                            &sub_geom,
+                            &ncfg,
+                            0,
+                            item.window.self_dual,
+                            &mut selector,
+                        );
+                        if nres.status == LnsStatus::Neutral {
+                            neutral_followup = nres.network;
+                        }
+                    }
+                }
+
                 let _ = w_tx.send(WindowCompletion {
                     epoch: item.epoch,
                     target_idx: item.target_idx,
@@ -1401,6 +2322,9 @@ pub fn run_split_ccd_marathon(
                     cegar_rounds: res.telemetry.cegar_rounds,
                     status: res.status,
                     self_dual: item.window.self_dual,
+                    knuth_attempts: res.knuth_orbit_attempted,
+                    knuth_hit: res.knuth_orbit_hit,
+                    neutral_followup,
                     candidate: res.network,
                 });
             }
@@ -1420,9 +2344,75 @@ pub fn run_split_ccd_marathon(
     let mut total_timeouts = 0u64;
     let mut total_improved = 0u64;
     let mut total_neutral = 0u64;
+    let mut total_knuth_attempts = 0u64;
+    let mut total_knuth_hits = 0u64;
+    let mut projection_hits = 0u64;
+    let mut projected_n20_sigs: HashSet<u64> = HashSet::new();
+    let mut last_neutral_proj_check = Instant::now() - Duration::from_secs(60);
     let mut total_evolver_moves = 0u64;
     let mut records_found = 0u64;
     let mut stopped_by_a2 = false;
+
+    let maybe_watch_n20_projection = |cand: &Network,
+                                      is_new_best: bool,
+                                      target_id: &str,
+                                      elapsed: f64,
+                                      projected_sigs: &mut HashSet<u64>,
+                                      last_neutral_check: &mut Instant,
+                                      projection_hits: &mut u64,
+                                      telemetry: &mut VisualisPublisher| {
+        if !should_run_n20_projection_watch(cand, is_new_best) {
+            return;
+        }
+        // Rate-limit non-new-best neutral-jump scans (e.g. 91@d12) so the coordinator never
+        // stalls, while always scanning new bests, size<=90, and size<=92@d<=11 immediately.
+        let urgent = is_new_best || cand.size() <= 90 || (cand.size() <= 92 && cand.depth() <= 11);
+        if !urgent && last_neutral_check.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        let sig = basin_signature(cand);
+        if projected_sigs.len() >= 10_000 || !projected_sigs.insert(sig) {
+            return;
+        }
+        if !urgent {
+            *last_neutral_check = Instant::now();
+        }
+        let hits = check_single_wire_projections(
+            cand,
+            &n19_thresholds,
+            Some(&cfg.records_dir),
+            target_id,
+            elapsed,
+        );
+        for h in hits {
+            *projection_hits += 1;
+            println!(
+                "*** N20->N19 PROJECTION RECORD *** source={target_id} wire={} fix={} -> N19L{}D{} (vs L{}D{}) swar={:.2}ms scalar={:.2}ms saved={:?}",
+                h.wire,
+                u8::from(h.fixed_one),
+                h.network.size(),
+                h.network.depth(),
+                h.baseline_size,
+                h.baseline_depth,
+                h.report.swar_ms,
+                h.report.scalar_ms,
+                h.checkpoint_paths.as_ref().map(|p| p.0.display().to_string())
+            );
+            telemetry.record_event(EventRow {
+                time: now_utc_rfc3339(),
+                event: "PROJECTION_RECORD".to_string(),
+                detail: format!(
+                    "N20->N19 wire={} fix={} -> N19L{}D{} (baseline L{}D{}, double_verify PASS)",
+                    h.wire,
+                    u8::from(h.fixed_one),
+                    h.network.size(),
+                    h.network.depth(),
+                    h.baseline_size,
+                    h.baseline_depth
+                ),
+            });
+        }
+    };
 
     let handle_candidate_record = |cand: Network,
                                    t_idx: usize,
@@ -1431,13 +2421,17 @@ pub fn run_split_ccd_marathon(
                                    states: &mut [TargetState],
                                    telemetry: &mut VisualisPublisher,
                                    shared: &Arc<SharedTargetControl>,
-                                   records_found: &mut u64|
+                                   records_found: &mut u64,
+                                   projected_sigs: &mut HashSet<u64>,
+                                   last_neutral_check: &mut Instant,
+                                   projection_hits: &mut u64|
      -> bool {
         if t_idx >= states.len() {
             return false;
         }
+        let base_sz = states[t_idx].target.published_size;
         let cur_best = &states[t_idx].best;
-        if !is_strict_improvement(&cand, cur_best) {
+        if !is_marathon_improvement(&cand, cur_best, mode, base_sz) {
             return false;
         }
         let report = verify_record_double(&cand);
@@ -1497,6 +2491,14 @@ pub fn run_split_ccd_marathon(
                 eprintln!("ERROR writing record checkpoint: {e}");
             }
         }
+        let _ = write_marathon_checkpoint(
+            &cfg.records_dir,
+            &states[t_idx].target,
+            &cand,
+            &report,
+            elapsed,
+            true,
+        );
 
         telemetry.record_event(EventRow {
             time: now_utc_rfc3339(),
@@ -1512,6 +2514,16 @@ pub fn run_split_ccd_marathon(
                 report.scalar_ms
             ),
         });
+        maybe_watch_n20_projection(
+            &cand,
+            true,
+            &states[t_idx].target.id,
+            elapsed,
+            projected_sigs,
+            last_neutral_check,
+            projection_hits,
+            telemetry,
+        );
         if t_idx == active_idx {
             shared.update_elite(
                 &cand,
@@ -1519,6 +2531,7 @@ pub fn run_split_ccd_marathon(
                 cfg.self_dual,
                 cfg.seed ^ *records_found,
                 max_window_k,
+                mode,
             );
         }
         true
@@ -1612,6 +2625,9 @@ pub fn run_split_ccd_marathon(
                     telemetry,
                     &shared,
                     &mut records_found,
+                    &mut projected_n20_sigs,
+                    &mut last_neutral_proj_check,
+                    &mut projection_hits,
                 );
             }
         }
@@ -1621,6 +2637,10 @@ pub fn run_split_ccd_marathon(
                 states[w.target_idx].windows += 1;
             }
             total_windows += 1;
+            total_knuth_attempts += w.knuth_attempts as u64;
+            if w.knuth_hit {
+                total_knuth_hits += 1;
+            }
             progress_dirty = true;
             match w.status {
                 LnsStatus::Unsat => {
@@ -1640,16 +2660,24 @@ pub fn run_split_ccd_marathon(
                         states[w.target_idx].improved += 1;
                     }
                     total_improved += 1;
+                    let origin = if w.knuth_hit {
+                        "CCD0-SAT-LNS-Knuth"
+                    } else {
+                        "CCD0-SAT-LNS"
+                    };
                     if let Some(cand) = w.candidate {
                         let _ = handle_candidate_record(
                             cand,
                             w.target_idx,
                             active_idx,
-                            "CCD0-SAT-LNS",
+                            origin,
                             &mut states,
                             telemetry,
                             &shared,
                             &mut records_found,
+                            &mut projected_n20_sigs,
+                            &mut last_neutral_proj_check,
+                            &mut projection_hits,
                         );
                     }
                 }
@@ -1666,11 +2694,21 @@ pub fn run_split_ccd_marathon(
                             total_neutral += 1;
                             total_unsat += 1;
                             shared.feed_neutral_seed(&cand);
+                            maybe_watch_n20_projection(
+                                &cand,
+                                false,
+                                &states[w.target_idx.min(states.len() - 1)].target.id,
+                                t_start.elapsed().as_secs_f64(),
+                                &mut projected_n20_sigs,
+                                &mut last_neutral_proj_check,
+                                &mut projection_hits,
+                                telemetry,
+                            );
                             telemetry.record_event(EventRow {
                                 time: now_utc_rfc3339(),
                                 event: "NEUTRAL_JUMP".to_string(),
                                 detail: format!(
-                                    "{} neutral jump N{}L{}D{} (sd={}) double-verified & fed to CCD1+CCD0",
+                                    "{} neutral jump N{}L{}D{} (sd={}) double-verified & fed to MAP-Elites",
                                     states[w.target_idx].target.id,
                                     cand.n,
                                     cand.size(),
@@ -1682,6 +2720,26 @@ pub fn run_split_ccd_marathon(
                     }
                 }
                 LnsStatus::Skipped => {}
+            }
+            if let Some(ncand) = w.neutral_followup {
+                let rep = verify_record_double(&ncand);
+                if rep.valid && w.epoch == shared.epoch.load(Ordering::Acquire) {
+                    if w.target_idx < states.len() {
+                        states[w.target_idx].neutral += 1;
+                    }
+                    total_neutral += 1;
+                    shared.feed_neutral_seed(&ncand);
+                    maybe_watch_n20_projection(
+                        &ncand,
+                        false,
+                        &states[w.target_idx.min(states.len() - 1)].target.id,
+                        t_start.elapsed().as_secs_f64(),
+                        &mut projected_n20_sigs,
+                        &mut last_neutral_proj_check,
+                        &mut projection_hits,
+                        telemetry,
+                    );
+                }
             }
             telemetry.record_marathon_window(MarathonWindowSample {
                 time: now_utc_rfc3339(),
@@ -1707,11 +2765,13 @@ pub fn run_split_ccd_marathon(
             shared.switch_target(
                 active_idx,
                 &seed,
+                states[active_idx].target.published_size,
                 max_d,
                 &layer_spans,
                 cfg.self_dual,
                 cfg.seed.wrapping_add(total_windows),
                 max_window_k,
+                mode,
             );
             telemetry.record_event(EventRow {
                 time: now_utc_rfc3339(),
@@ -1777,7 +2837,9 @@ pub fn run_split_ccd_marathon(
                 sat_improved: total_improved as i64,
                 neutral_jumps: total_neutral as i64,
                 timeouts: total_timeouts as i64,
-                queue_depth: shared.queue.len() as i64,
+                queue_depth: shared.queue.dirty_len() as i64,
+                map_elites_cells: shared.queue.occupied_cells() as i64,
+                map_elites_capacity: shared.queue.capacity() as i64,
             });
             telemetry.set_scoreboard(build_scoreboard(&states));
             try_flush_telemetry(telemetry, false, Some(MeasurementStatus::Running));
@@ -1787,7 +2849,7 @@ pub fn run_split_ccd_marathon(
             let elapsed = t_start.elapsed().as_secs_f64();
             let st = &states[active_idx];
             println!(
-                "[{:6.1}s] target={} best=L{}D{} (d={:+}) fed={} swept={} q={} ccd1={:.3}Mst/s sat_win={} unsat={} ({:.1}/m) to={} rec={}",
+                "[{:6.1}s] target={} best=L{}D{} (d={:+}) fed={} swept={} cells={}/{} ccd1={:.3}Mst/s sat_win={} unsat={} ({:.1}/m) neut={} orb={}/{} to={} rec={}",
                 elapsed,
                 st.target.id,
                 st.best.size(),
@@ -1795,7 +2857,8 @@ pub fn run_split_ccd_marathon(
                 st.best.size() as isize - st.target.published_size as isize,
                 shared.queue.unique_fed(),
                 shared.queue.basins_consumed(),
-                shared.queue.len(),
+                shared.queue.occupied_cells(),
+                shared.queue.capacity(),
                 rolling_msteps_per_s,
                 total_windows,
                 total_unsat,
@@ -1804,6 +2867,9 @@ pub fn run_split_ccd_marathon(
                 } else {
                     0.0
                 },
+                total_neutral,
+                total_knuth_attempts,
+                total_knuth_hits,
                 total_timeouts,
                 records_found
             );
@@ -1848,6 +2914,9 @@ pub fn run_split_ccd_marathon(
                 telemetry,
                 &shared,
                 &mut records_found,
+                &mut projected_n20_sigs,
+                &mut last_neutral_proj_check,
+                &mut projection_hits,
             );
         }
     }
@@ -1856,6 +2925,10 @@ pub fn run_split_ccd_marathon(
             states[w.target_idx].windows += 1;
         }
         total_windows += 1;
+        total_knuth_attempts += w.knuth_attempts as u64;
+        if w.knuth_hit {
+            total_knuth_hits += 1;
+        }
         match w.status {
             LnsStatus::Unsat => {
                 if w.target_idx < states.len() {
@@ -1874,16 +2947,24 @@ pub fn run_split_ccd_marathon(
                     states[w.target_idx].improved += 1;
                 }
                 total_improved += 1;
+                let origin = if w.knuth_hit {
+                    "CCD0-SAT-LNS-Knuth"
+                } else {
+                    "CCD0-SAT-LNS"
+                };
                 if let Some(cand) = w.candidate {
                     let _ = handle_candidate_record(
                         cand,
                         w.target_idx,
                         active_idx,
-                        "CCD0-SAT-LNS",
+                        origin,
                         &mut states,
                         telemetry,
                         &shared,
                         &mut records_found,
+                        &mut projected_n20_sigs,
+                        &mut last_neutral_proj_check,
+                        &mut projection_hits,
                     );
                 }
             }
@@ -1900,6 +2981,14 @@ pub fn run_split_ccd_marathon(
                 }
             }
             LnsStatus::Skipped => {}
+        }
+        if let Some(ncand) = w.neutral_followup {
+            if verify_record_double(&ncand).valid {
+                if w.target_idx < states.len() {
+                    states[w.target_idx].neutral += 1;
+                }
+                total_neutral += 1;
+            }
         }
         telemetry.record_marathon_window(MarathonWindowSample {
             time: now_utc_rfc3339(),
@@ -1961,7 +3050,9 @@ pub fn run_split_ccd_marathon(
         sat_improved: total_improved as i64,
         neutral_jumps: total_neutral as i64,
         timeouts: total_timeouts as i64,
-        queue_depth: shared.queue.len() as i64,
+        queue_depth: shared.queue.dirty_len() as i64,
+        map_elites_cells: shared.queue.occupied_cells() as i64,
+        map_elites_capacity: shared.queue.capacity() as i64,
     });
     telemetry.set_scoreboard(build_scoreboard(&states));
     telemetry.record_event(EventRow {
@@ -1972,7 +3063,9 @@ pub fn run_split_ccd_marathon(
             "COMPLETED".to_string()
         },
         detail: format!(
-            "elapsed={elapsed_s:.1}s windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/min) timeouts={total_timeouts} fed={} swept={} evolver_moves={total_evolver_moves} records={records_found}",
+            "elapsed={elapsed_s:.1}s mode={mode_label} windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/min) timeouts={total_timeouts} neutral={total_neutral} knuth={total_knuth_attempts}/{total_knuth_hits} cells={}/{} fed={} swept={} proj_hits={projection_hits} evolver_moves={total_evolver_moves} records={records_found}",
+            shared.queue.occupied_cells(),
+            shared.queue.capacity(),
             shared.queue.unique_fed(),
             shared.queue.basins_consumed()
         ),
@@ -1980,9 +3073,11 @@ pub fn run_split_ccd_marathon(
     try_flush_telemetry(telemetry, true, Some(term_status));
 
     println!(
-        "marathon(split-ccd) DONE: elapsed={elapsed_s:.2}s windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/m) timeouts={total_timeouts} improved={total_improved} neutral={total_neutral} basins_fed={} basins_swept={} early_prefixes={} evolver_moves={total_evolver_moves} ({:.3}Mst/s) records={records_found} stopped_by_a2={stopped_by_a2}",
+        "marathon(split-ccd) DONE: mode={mode_label} elapsed={elapsed_s:.2}s windows={total_windows} unsat={total_unsat} ({unsat_per_min:.1}/m) timeouts={total_timeouts} improved={total_improved} neutral={total_neutral} knuth_attempts={total_knuth_attempts} knuth_hits={total_knuth_hits} basins_fed={} basins_swept={} map_elites_cells={}/{} early_prefixes={} proj_hits={projection_hits} evolver_moves={total_evolver_moves} ({:.3}Mst/s) records={records_found} stopped_by_a2={stopped_by_a2}",
         shared.queue.unique_fed(),
         shared.queue.basins_consumed(),
+        shared.queue.occupied_cells(),
+        shared.queue.capacity(),
         shared.queue.distinct_early_prefixes(),
         if elapsed_s > 0.1 {
             (total_evolver_moves as f64 / 1_000_000.0) / elapsed_s
@@ -2003,7 +3098,12 @@ pub fn run_split_ccd_marathon(
         total_timeouts,
         total_improved,
         total_neutral,
+        total_knuth_attempts,
+        total_knuth_hits,
         unique_basins_fed: shared.queue.unique_fed(),
+        map_elites_cells: shared.queue.occupied_cells(),
+        map_elites_capacity: shared.queue.capacity(),
+        projection_hits,
         total_evolver_moves,
         records_found,
     }
@@ -2031,22 +3131,23 @@ mod tests {
     #[test]
     fn test_basin_queue_dedup_and_bounded_eviction() {
         let n6 = builtin_network(6).unwrap();
-        let q = BasinQueue::new(3);
+        let q = MapElitesArchive::new(6);
+        assert_eq!(q.capacity(), 96);
         assert!(q.push_distinct(n6.clone()));
         assert!(!q.push_distinct(n6.clone()), "duplicate must be rejected");
         assert!(!q.push_distinct(n6.dual()), "dual duplicate must be rejected");
         assert_eq!(q.unique_fed(), 1);
-        assert_eq!(q.len(), 1);
+        assert_eq!(q.occupied_cells(), 1);
 
-        // Add distinct larger valid networks and verify bounded FIFO eviction.
+        // Add distinct larger valid networks and verify bounded grid capacity.
         for i in 0..4usize {
             let mut m = n6.clone();
             m.comparators.push(Comparator::new(0, (1 + (i % 5)) as u8));
             m.comparators.push(Comparator::new((i % 4) as u8, 5));
             let _ = q.push_distinct(m);
         }
-        assert!(q.len() <= 3, "queue must stay bounded at cap=3");
-        assert!(q.pop_freshest().is_some());
+        assert!(q.occupied_cells() <= 96, "archive must stay bounded at capacity=96");
+        assert!(q.pop_next_basin().is_some());
         assert_eq!(q.basins_consumed(), 1);
     }
 
@@ -2163,8 +3264,9 @@ mod tests {
         perm_l0.comparators.swap(0, 1);
         assert_eq!(basin_signature(&n5), basin_signature(&perm_l0));
 
-        // Queue deduplicates asymmetric network with its dual.
-        let q = BasinQueue::new(8);
+        // Archive deduplicates asymmetric network with its dual.
+        let q = MapElitesArchive::new(5);
+        assert_eq!(q.capacity(), 144);
         assert!(q.push_distinct(n5.clone()));
         assert!(!q.push_distinct(n5.dual()));
         assert_eq!(q.unique_fed(), 1);
@@ -2185,7 +3287,7 @@ mod tests {
     #[test]
     fn test_next_window_single_flight_no_dropped_basins() {
         let n6 = builtin_network(6).unwrap();
-        let queue = Arc::new(BasinQueue::new(32));
+        let queue = Arc::new(MapElitesArchive::new(6));
         // Push 5 distinct valid basins (seed + 4 slightly padded variants).
         assert!(queue.push_distinct(n6.clone()));
         for i in 0..4usize {
@@ -2193,7 +3295,7 @@ mod tests {
             m.comparators.push(Comparator::new(0, (1 + i) as u8));
             assert!(queue.push_distinct(m));
         }
-        assert_eq!(queue.len(), 5);
+        assert!(queue.occupied_cells() >= 1);
 
         let shared = Arc::new(SharedTargetControl {
             epoch: AtomicU64::new(1),
@@ -2207,11 +3309,12 @@ mod tests {
             pause_flag: AtomicBool::new(false),
             best_size: AtomicU64::new(n6.size() as u64),
             best_depth: AtomicU64::new(n6.depth() as u64),
+            base_size: AtomicU64::new(n6.size() as u64),
             max_depth: AtomicU64::new(n6.depth() as u64),
         });
 
         // Hammer next_window concurrently from 8 threads when work_queue starts empty:
-        // exactly 1 basin should be popped from BasinQueue to refill work_queue (not 8!).
+        // single-flight refill must consume at most 2 cells (never 8!).
         let seed_ctr = Arc::new(AtomicU64::new(1));
         let barrier = Arc::new(std::sync::Barrier::new(8));
         let mut handles = Vec::new();
@@ -2221,18 +3324,15 @@ mod tests {
             let b = Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
                 b.wait();
-                s.next_window(&[3], SelfDualPolicy::Auto, &sc, 0)
+                s.next_window(&[3], SelfDualPolicy::Auto, &sc, 0, MarathonMode::ReduceSize)
             }));
         }
         let popped: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert!(popped.iter().all(|w| w.is_some()));
-        // A single N6L12D5 basin generates 6 windows (3 sd=T + 3 sd=F), so 8 calls must
-        // consume at most 2 basins (1st basin = 6 windows, 2nd basin = 2 windows), NEVER 8!
         let consumed = queue.basins_consumed();
         assert!(
             consumed <= 2,
             "single-flight refill must not discard basins under contention (consumed={consumed})"
         );
-        assert_eq!(queue.len() as u64 + consumed, 5);
     }
 }

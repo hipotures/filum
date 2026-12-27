@@ -223,6 +223,8 @@ pub struct MarathonProgressPoint {
     pub neutral_jumps: i64,
     pub timeouts: i64,
     pub queue_depth: i64,
+    pub map_elites_cells: i64,
+    pub map_elites_capacity: i64,
 }
 
 /// A single SAT-LNS window observation appended to `sat_windows` in marathon mode.
@@ -1266,7 +1268,9 @@ fn build_marathon_definition_v1(
         {{"id": "sat_improved", "type": "integer", "label": "SAT improved", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
         {{"id": "neutral_jumps", "type": "integer", "label": "Neutral jumps", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
         {{"id": "timeouts", "type": "integer", "label": "Timeouts", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
-        {{"id": "queue_depth", "type": "integer", "label": "NetworkSink queue depth", "unit": "nets", "domain": "discrete", "min": 0, "max": null, "quantization": 1}}
+        {{"id": "queue_depth", "type": "integer", "label": "Archive queue depth", "unit": "nets", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "map_elites_cells", "type": "integer", "label": "MAP-Elites cells", "unit": "cells", "domain": "discrete", "min": 0, "max": null, "quantization": 1}},
+        {{"id": "map_elites_capacity", "type": "integer", "label": "MAP-Elites capacity", "unit": "cells", "domain": "discrete", "min": 1, "max": null, "quantization": 1}}
       ]
     }},
     {{
@@ -1396,6 +1400,14 @@ fn build_marathon_definition_v1(
       "reduce": "last"
     }},
     {{
+      "id": "kpi_map_elites_cells",
+      "title": "MAP-Elites cells",
+      "kind": "kpi",
+      "datasets": ["progress"],
+      "field": "map_elites_cells",
+      "reduce": "last"
+    }},
+    {{
       "id": "scoreboard_table",
       "title": "Target Scoreboard (SWAR + Scalar 2^N verified)",
       "kind": "table",
@@ -1462,14 +1474,14 @@ fn build_marathon_definition_v1(
     }},
     {{
       "id": "basins_chart",
-      "title": "Basins Fed vs Swept & Queue Depth",
+      "title": "Basins Fed vs Swept, Queue Depth & MAP-Elites Coverage",
       "kind": "chart",
       "datasets": ["progress"],
       "option": {{
         "xAxis": {{"type": "time", "name": "UTC"}},
         "yAxis": [
           {{"type": "value", "name": "Basins (nets)", "min": 0, "minInterval": 1}},
-          {{"type": "value", "name": "Queue depth (nets)", "min": 0, "minInterval": 1, "position": "right"}}
+          {{"type": "value", "name": "Queue / cells", "min": 0, "minInterval": 1, "position": "right"}}
         ],
         "series": [
           {{
@@ -1493,6 +1505,14 @@ fn build_marathon_definition_v1(
             "yAxisIndex": 1,
             "showSymbol": false,
             "encode": {{"x": "time", "y": "queue_depth", "tooltip": ["windows_attempted"]}}
+          }},
+          {{
+            "name": "MAP-Elites cells",
+            "type": "line",
+            "step": "end",
+            "yAxisIndex": 1,
+            "showSymbol": false,
+            "encode": {{"x": "time", "y": "map_elites_cells", "tooltip": ["map_elites_capacity", "basins_consumed"]}}
           }}
         ]
       }}
@@ -1571,9 +1591,9 @@ fn build_marathon_definition_v1(
           "widgets": ["kpi_ccd1_msteps_per_sec", "kpi_ccd0_unsat_per_min", "kpi_windows_done", "kpi_timeouts"]
         }},
         {{
-          "title": "Consumption & Wall Clock",
-          "columns": 2,
-          "widgets": ["kpi_basins_consumed", "kpi_elapsed_s"]
+          "title": "Consumption, Archive & Wall Clock",
+          "columns": 3,
+          "widgets": ["kpi_basins_consumed", "kpi_map_elites_cells", "kpi_elapsed_s"]
         }},
         {{
           "title": "Scoreboard",
@@ -1680,7 +1700,7 @@ fn build_measurement_json(
         let mut items = Vec::with_capacity(payload.marathon_progress.len());
         for p in &payload.marathon_progress {
             items.push(format!(
-                "{{\"time\":{},\"elapsed_s\":{},\"best_size\":{},\"best_depth\":{},\"delta_size\":{},\"unique_basins_fed\":{},\"basins_consumed\":{},\"ccd1_msteps_per_sec\":{},\"ccd0_unsat_per_min\":{},\"windows_attempted\":{},\"unsat_count\":{},\"sat_improved\":{},\"neutral_jumps\":{},\"timeouts\":{},\"queue_depth\":{}}}",
+                "{{\"time\":{},\"elapsed_s\":{},\"best_size\":{},\"best_depth\":{},\"delta_size\":{},\"unique_basins_fed\":{},\"basins_consumed\":{},\"ccd1_msteps_per_sec\":{},\"ccd0_unsat_per_min\":{},\"windows_attempted\":{},\"unsat_count\":{},\"sat_improved\":{},\"neutral_jumps\":{},\"timeouts\":{},\"queue_depth\":{},\"map_elites_cells\":{},\"map_elites_capacity\":{}}}",
                 json_escape(&p.time),
                 fmt_f64_json_prec(p.elapsed_s, 1),
                 fmt_opt_i64(p.best_size),
@@ -1695,7 +1715,9 @@ fn build_measurement_json(
                 p.sat_improved,
                 p.neutral_jumps,
                 p.timeouts,
-                p.queue_depth
+                p.queue_depth,
+                p.map_elites_cells,
+                p.map_elites_capacity
             ));
         }
         ds_parts.push(format!("\"progress\":[{}]", items.join(",")));
@@ -1947,6 +1969,8 @@ mod tests {
             neutral_jumps: 0,
             timeouts: 2,
             queue_depth: 5,
+            map_elites_cells: 12,
+            map_elites_capacity: 96,
         });
         pub_v.record_marathon_window(MarathonWindowSample {
             time: now.clone(),
@@ -1973,6 +1997,8 @@ mod tests {
             .expect("terminal flush should write file");
         let content = fs::read_to_string(&p).unwrap();
         assert!(content.contains("\"unique_basins_fed\":7"));
+        assert!(content.contains("\"map_elites_cells\":12"));
+        assert!(content.contains("\"map_elites_capacity\":96"));
         assert!(content.contains("\"self_dual\":\"self-dual\""));
         assert!(content.contains("\"msteps_per_s\":0.085"));
         assert!(content.contains("\"solve_ms\":0.100"));
