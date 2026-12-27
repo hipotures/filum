@@ -401,6 +401,162 @@ pub fn failing_after_prefix_and_suffix(
     out
 }
 
+/// Returns `true` iff `perm` is the identity permutation `0..perm.len()`.
+#[inline]
+pub fn is_identity_perm(perm: &[u8]) -> bool {
+    perm.iter().enumerate().all(|(i, &p)| p as usize == i)
+}
+
+/// Applies wire permutation `perm` to a bit-packed 0-1 vector (`bit a -> bit perm[a]`).
+#[inline]
+pub fn apply_perm_u32(perm: &[u8], x: u32) -> u32 {
+    let mut out = 0u32;
+    let mut bits = x;
+    while bits != 0 {
+        let a = bits.trailing_zeros() as usize;
+        out |= 1u32 << perm[a];
+        bits &= bits - 1;
+    }
+    out
+}
+
+/// Result of pushing a boundary wire permutation `π` rightward through a fixed suffix `S`
+/// via Knuth TAOCP 5.3.4 Ex. 16 untangling: `S(π(x)) == π'(S_π(x))` for all `x ∈ {0,1}^n`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuffixOrbitVariant {
+    /// Entry boundary permutation `π` (wire `a` maps to `entry_perm[a]`).
+    pub entry_perm: Vec<u8>,
+    /// Canonicalized standard-form transformed suffix `S_π` (`|S_π| == |S|`, `depth(S_π) == depth(S)`).
+    pub suffix: Vec<Comparator>,
+    /// Residual exit permutation `π'` (`0..n` when `π' == id`).
+    pub exit_perm: Vec<u8>,
+    /// ASAP parallel depth of `S_π`.
+    pub depth: usize,
+    /// Canonical structural fingerprint of `S_π` (invariant to intra-layer commutation).
+    pub canonical_fp: u64,
+}
+
+/// Pushes boundary wire permutation `entry_perm` rightward through standard-form suffix `suffix`
+/// using Knuth TAOCP 5.3.4 Ex. 16 untangling.
+///
+/// Lemma: for every standard comparator `(i, j)` (`i < j`), let `a = π⁻¹(i)`, `b = π⁻¹(j)`.
+/// - If `a < b`: emit `(a, b)`, leaving `π` unchanged.
+/// - If `a > b`: emit `(b, a)`, updating `π ← π ∘ (a b)` (equivalently swapping `inv[i], inv[j]`).
+///
+/// Returns `(s_pi, exit_perm)` satisfying:
+/// - `suffix(entry_perm(x)) == exit_perm(s_pi(x))` for all `x ∈ {0,1}^n`,
+/// - `s_pi.len() == suffix.len()`,
+/// - `compute_depth(n, &s_pi) == compute_depth(n, suffix)`.
+pub fn push_perm_through_suffix(
+    n: usize,
+    entry_perm: &[u8],
+    suffix: &[Comparator],
+) -> (Vec<Comparator>, Vec<u8>) {
+    assert_eq!(entry_perm.len(), n, "entry_perm length must equal n");
+    let mut perm = entry_perm.to_vec();
+    let mut inv = vec![0usize; n];
+    for (a, &p) in perm.iter().enumerate() {
+        let pi = p as usize;
+        assert!(pi < n, "entry_perm value {pi} out of bounds for n={n}");
+        inv[pi] = a;
+    }
+
+    let mut out = Vec::with_capacity(suffix.len());
+    for &c in suffix {
+        let i = c.i as usize;
+        let j = c.j as usize;
+        let a = inv[i];
+        let b = inv[j];
+        if a < b {
+            out.push(Comparator::new(a as u8, b as u8));
+        } else {
+            out.push(Comparator::new(b as u8, a as u8));
+            perm.swap(a, b);
+            inv.swap(i, j);
+        }
+    }
+    (out, perm)
+}
+
+/// Canonicalizes a comparator slice into ASAP parallel layers with sorted comparators per layer,
+/// returning `(canonical_slice, depth, fingerprint)`.
+pub fn canonicalize_suffix_slice(n: usize, suffix: &[Comparator]) -> (Vec<Comparator>, usize, u64) {
+    let mut layers = compute_layers(n, suffix);
+    let depth = layers.len();
+    let mut flat = Vec::with_capacity(suffix.len());
+    for layer in &mut layers {
+        layer.sort();
+        flat.extend_from_slice(layer);
+    }
+    let mut h = fingerprint_comparators(n, &flat);
+    for layer in &layers {
+        h ^= (layer.len() as u64) << 32;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (flat, depth, h)
+}
+
+/// Enumerates distinct, non-identity `π' == id` suffix variants `{S_π}` obtained by pushing
+/// single 2-wire transpositions `π = (a b)` rightward through `suffix` via Knuth TAOCP 5.3.4 Ex. 16.
+///
+/// Guarantees:
+/// - Every returned variant satisfies `is_identity_perm(&v.exit_perm)`.
+/// - Every returned variant satisfies `v.depth <= compute_depth(n, suffix)` (0 depth increase).
+/// - Excludes the original canonical suffix `S` and deduplicates by canonical suffix fingerprint.
+/// - Deterministic `(a, b)` enumeration order, capped at `max_variants`.
+pub fn enumerate_suffix_orbit(
+    n: usize,
+    suffix: &[Comparator],
+    max_variants: usize,
+) -> Vec<SuffixOrbitVariant> {
+    if n < 2 || suffix.is_empty() || max_variants == 0 {
+        return Vec::new();
+    }
+
+    let (_, orig_depth, orig_fp) = canonicalize_suffix_slice(n, suffix);
+    let mut touched = vec![false; n];
+    for &c in suffix {
+        touched[c.i as usize] = true;
+        touched[c.j as usize] = true;
+    }
+    let active: Vec<usize> = (0..n).filter(|&w| touched[w]).collect();
+    if active.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    seen.insert(orig_fp);
+    let mut out = Vec::with_capacity(max_variants.min(32));
+    let mut entry_perm: Vec<u8> = (0..n as u8).collect();
+
+    for ai in 0..active.len() {
+        let a = active[ai];
+        for bi in (ai + 1)..active.len() {
+            let b = active[bi];
+            entry_perm.swap(a, b);
+            let (raw_s_pi, exit_perm) = push_perm_through_suffix(n, &entry_perm, suffix);
+            if is_identity_perm(&exit_perm) {
+                let (canon_s_pi, depth, fp) = canonicalize_suffix_slice(n, &raw_s_pi);
+                if depth <= orig_depth && seen.insert(fp) {
+                    out.push(SuffixOrbitVariant {
+                        entry_perm: entry_perm.clone(),
+                        suffix: canon_s_pi,
+                        exit_perm,
+                        depth,
+                        canonical_fp: fp,
+                    });
+                    if out.len() >= max_variants {
+                        entry_perm.swap(a, b);
+                        return out;
+                    }
+                }
+            }
+            entry_perm.swap(a, b);
+        }
+    }
+    out
+}
+
 /// Computes a 64-bit structural fingerprint of a comparator list.
 pub fn fingerprint_comparators(n: usize, comparators: &[Comparator]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (n as u64);

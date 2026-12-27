@@ -27,7 +27,8 @@ use nodus::{Lit, PinMode, SolveBudget, SolveStatus, SolverConfig};
 
 use crate::cegar_select::CegarSelector;
 use crate::network::{
-    Comparator, MAX_BITSET_N, Network, compute_depth, compute_layers, is_sorted_bits,
+    Comparator, MAX_BITSET_N, Network, compute_depth, compute_layers, enumerate_suffix_orbit,
+    is_sorted_bits,
 };
 use crate::sat_common::{
     CnfBuilder, MonotonePolarity, SatTelemetry, Signal, dual_vector, encode_at_least_k_totalizer,
@@ -131,6 +132,10 @@ pub struct LnsConfig {
     pub warm_neutral_after_unsat_ms: Option<u64>,
     /// Budget (ms) for the warm Phase-B neutral jump after a fast Phase-A UNSAT.
     pub warm_neutral_budget_ms: u64,
+    /// Maximum number of external Knuth TAOCP 5.3.4 Ex. 16 suffix permutation orbit variants
+    /// `{S_π}` (`π' == id`, zero depth increase) to solve after the base suffix proves `UNSAT`
+    /// (`0` disables outer orbit expansion).
+    pub knuth_orbit_budget: usize,
 }
 
 impl Default for LnsConfig {
@@ -157,6 +162,7 @@ impl Default for LnsConfig {
             use_monotone_encoding: true,
             warm_neutral_after_unsat_ms: None,
             warm_neutral_budget_ms: 300,
+            knuth_orbit_budget: 0,
         }
     }
 }
@@ -190,6 +196,10 @@ pub struct LnsResult {
     pub op_size: usize,
     pub failing_ps_count: usize,
     pub final_test_count: usize,
+    /// Number of external Knuth TAOCP 5.3.4 Ex. 16 `{S_π}` suffix variants attempted after base `UNSAT`.
+    pub knuth_orbit_attempted: usize,
+    /// `true` iff an `Improved` result was produced via a non-identity Knuth `{S_π}` suffix variant.
+    pub knuth_orbit_hit: bool,
     pub telemetry: SatTelemetry,
 }
 
@@ -1368,6 +1378,13 @@ pub fn optimize_window_with_options(
 
 /// Same as [`optimize_window_with_options`], reusing a caller-owned [`CegarSelector`] across
 /// windows to avoid repeated `OutputBitset` and scratch-vector allocations on hot worker threads.
+///
+/// When `cfg.knuth_orbit_budget > 0` and the base window's Phase A proves `UNSAT` with remaining
+/// time inside `cfg.window_timeout_ms`, enumerates up to `cfg.knuth_orbit_budget` distinct
+/// `π' == id` Knuth TAOCP 5.3.4 Ex. 16 suffix variants `{S_π}` (preserving 100% constant-folded
+/// fixed-suffix SAT and zero depth increase) and attempts each variant sequentially.
+/// Every accepted `Improved` hit from a non-identity `{S_π}` variant passes both SWAR `2^N` and
+/// standalone scalar `2^N` verification.
 pub fn optimize_window_with_selector(
     net: &Network,
     geom: &WindowGeometry,
@@ -1376,46 +1393,181 @@ pub fn optimize_window_with_selector(
     self_dual: bool,
     selector: &mut CegarSelector,
 ) -> LnsResult {
+    let outer_start = Instant::now();
+    let (mut base_res, phase_a_unsat, orig_suffix) = optimize_window_single_suffix(
+        net,
+        geom,
+        cfg,
+        extra_layers,
+        self_dual,
+        None,
+        selector,
+    );
+
+    if cfg.knuth_orbit_budget == 0
+        || !phase_a_unsat
+        || base_res.status == LnsStatus::Improved
+        || matches!(cfg.mode, LnsMode::NeutralJump)
+    {
+        return base_res;
+    }
+
+    let Some(suffix) = orig_suffix else {
+        return base_res;
+    };
+    if suffix.is_empty() {
+        return base_res;
+    }
+
+    let orbit = enumerate_suffix_orbit(net.n, &suffix, cfg.knuth_orbit_budget);
+    if orbit.is_empty() {
+        return base_res;
+    }
+
+    let total_variants = orbit.len();
+    let mut attempted = 0usize;
+    for (idx, variant) in orbit.iter().enumerate() {
+        let elapsed_ms = outer_start.elapsed().as_secs_f64() * 1000.0;
+        let rem_ms = cfg.window_timeout_ms as f64 - elapsed_ms;
+        if rem_ms < 120.0 {
+            break;
+        }
+        let left = (total_variants - idx) as f64;
+        let var_budget_ms = (rem_ms / left).max(120.0).min(rem_ms) as u64;
+
+        let mut vcfg = cfg.clone();
+        vcfg.knuth_orbit_budget = 0;
+        vcfg.warm_neutral_after_unsat_ms = None;
+        vcfg.window_timeout_ms = var_budget_ms;
+        vcfg.round_timeout_ms = vcfg.round_timeout_ms.min(var_budget_ms);
+        vcfg.portfolio_timeout_ms = vcfg.portfolio_timeout_ms.min(var_budget_ms);
+        vcfg.seed = cfg
+            .seed
+            .wrapping_add(((idx as u64) + 1).wrapping_mul(0xD6E8_FEB8_6659_FD93));
+
+        attempted += 1;
+        let (vres, _, _) = optimize_window_single_suffix(
+            net,
+            geom,
+            &vcfg,
+            extra_layers,
+            self_dual,
+            Some(&variant.suffix),
+            selector,
+        );
+        base_res.telemetry.total_solve_ms += vres.telemetry.total_solve_ms;
+        base_res.telemetry.timers.t_op_extract_ms += vres.telemetry.timers.t_op_extract_ms;
+        base_res.telemetry.timers.t_cnf_build_ms += vres.telemetry.timers.t_cnf_build_ms;
+        base_res.telemetry.timers.t_cegar_verify_ms += vres.telemetry.timers.t_cegar_verify_ms;
+
+        if vres.status == LnsStatus::Improved {
+            let mut hit = vres;
+            hit.knuth_orbit_attempted = attempted;
+            hit.knuth_orbit_hit = true;
+            hit.telemetry.total_solve_ms = base_res.telemetry.total_solve_ms;
+            return hit;
+        }
+    }
+
+    base_res.knuth_orbit_attempted = attempted;
+    base_res
+}
+
+/// Runs Exact Window SAT-LNS substituting an explicit Knuth-transformed suffix `suffix_override`
+/// (`S_π` with `π' == id`). Every accepted `Improved` hit passes both SWAR `2^N` and standalone
+/// scalar `2^N` verification.
+pub fn optimize_window_with_suffix_override(
+    net: &Network,
+    geom: &WindowGeometry,
+    cfg: &LnsConfig,
+    extra_layers: usize,
+    self_dual: bool,
+    suffix_override: &[Comparator],
+    selector: &mut CegarSelector,
+) -> LnsResult {
+    let (mut res, _, _) = optimize_window_single_suffix(
+        net,
+        geom,
+        cfg,
+        extra_layers,
+        self_dual,
+        Some(suffix_override),
+        selector,
+    );
+    res.knuth_orbit_attempted = 1;
+    if res.status == LnsStatus::Improved {
+        res.knuth_orbit_hit = true;
+    }
+    res
+}
+
+fn optimize_window_single_suffix(
+    net: &Network,
+    geom: &WindowGeometry,
+    cfg: &LnsConfig,
+    extra_layers: usize,
+    self_dual: bool,
+    suffix_override: Option<&[Comparator]>,
+    selector: &mut CegarSelector,
+) -> (LnsResult, bool, Option<Vec<Comparator>>) {
     let start = Instant::now();
     let mut telemetry = SatTelemetry::default();
     let old_size = net.size();
     let old_depth = net.depth();
+    let is_suffix_override = suffix_override.is_some();
 
     let t_op = Instant::now();
-    let Some(win) = extract_window(net, geom, cfg, extra_layers, self_dual) else {
+    let Some(mut win) = extract_window(net, geom, cfg, extra_layers, self_dual) else {
         telemetry.timers.t_op_extract_ms += t_op.elapsed().as_secs_f64() * 1000.0;
-        return LnsResult {
-            status: LnsStatus::Skipped,
-            network: None,
-            old_size,
-            new_size: old_size,
-            old_depth,
-            new_depth: old_depth,
-            window_k: 0,
-            active_wires: 0,
-            op_size: 0,
-            failing_ps_count: 0,
-            final_test_count: 0,
-            telemetry,
-        };
+        return (
+            LnsResult {
+                status: LnsStatus::Skipped,
+                network: None,
+                old_size,
+                new_size: old_size,
+                old_depth,
+                new_depth: old_depth,
+                window_k: 0,
+                active_wires: 0,
+                op_size: 0,
+                failing_ps_count: 0,
+                final_test_count: 0,
+                knuth_orbit_attempted: 0,
+                knuth_orbit_hit: false,
+                telemetry,
+            },
+            false,
+            None,
+        );
     };
+
+    if let Some(s_ov) = suffix_override {
+        win.suffix = s_ov.to_vec();
+        win.suffix_first_on_wire = compute_first_on_wire(win.n, &win.suffix);
+    }
 
     if win.n > MAX_BITSET_N {
         telemetry.timers.t_op_extract_ms += t_op.elapsed().as_secs_f64() * 1000.0;
-        return LnsResult {
-            status: LnsStatus::Skipped,
-            network: None,
-            old_size,
-            new_size: old_size,
-            old_depth,
-            new_depth: old_depth,
-            window_k: win.window_k,
-            active_wires: win.active_wires.len(),
-            op_size: 0,
-            failing_ps_count: 0,
-            final_test_count: 0,
-            telemetry,
-        };
+        return (
+            LnsResult {
+                status: LnsStatus::Skipped,
+                network: None,
+                old_size,
+                new_size: old_size,
+                old_depth,
+                new_depth: old_depth,
+                window_k: win.window_k,
+                active_wires: win.active_wires.len(),
+                op_size: 0,
+                failing_ps_count: 0,
+                final_test_count: 0,
+                knuth_orbit_attempted: 0,
+                knuth_orbit_hit: false,
+                telemetry,
+            },
+            false,
+            None,
+        );
     }
 
     // Build suffix with fixed gates preserved (used for quick failing_ps seed check).
@@ -1461,23 +1613,40 @@ pub fn optimize_window_with_selector(
             let new_size = candidate.size();
             let new_depth = candidate.depth();
             let depth_ok = cfg.max_depth_limit.is_none_or(|dl| new_depth <= dl);
-            if depth_ok
-                && (new_size < old_size || (new_size == old_size && new_depth < old_depth))
-            {
-                return LnsResult {
-                    status: LnsStatus::Improved,
-                    network: Some(candidate),
-                    old_size,
-                    new_size,
-                    old_depth,
-                    new_depth,
-                    window_k: win.window_k,
-                    active_wires: win.active_wires.len(),
-                    op_size,
-                    failing_ps_count,
-                    final_test_count: 0,
-                    telemetry,
-                };
+            let meets_goal = match cfg.mode {
+                LnsMode::CompressDepth { target_delta, .. } => {
+                    let max_allowed = ((old_size as isize) + target_delta).max(0) as usize;
+                    (new_depth < old_depth && new_size <= max_allowed)
+                        || (new_depth <= old_depth && new_size < old_size)
+                }
+                _ => new_size < old_size || (new_size == old_size && new_depth < old_depth),
+            };
+            if depth_ok && meets_goal {
+                let scalar_ok = !is_suffix_override
+                    && !matches!(cfg.mode, LnsMode::CompressDepth { .. })
+                    || verify_exhaustive_scalar(candidate.n, &candidate.as_pairs()).is_ok();
+                if scalar_ok {
+                    return (
+                        LnsResult {
+                            status: LnsStatus::Improved,
+                            network: Some(candidate),
+                            old_size,
+                            new_size,
+                            old_depth,
+                            new_depth,
+                            window_k: win.window_k,
+                            active_wires: win.active_wires.len(),
+                            op_size,
+                            failing_ps_count,
+                            final_test_count: 0,
+                            knuth_orbit_attempted: 0,
+                            knuth_orbit_hit: false,
+                            telemetry,
+                        },
+                        false,
+                        None,
+                    );
+                }
             }
         } else {
             telemetry.timers.t_cegar_verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
@@ -1656,18 +1825,34 @@ pub fn optimize_window_with_selector(
                         match cfg.mode {
                             LnsMode::ReduceSize { .. } => {
                                 if new_size < old_size {
-                                    found_net = Some(candidate);
-                                    final_status = LnsStatus::Improved;
-                                    break;
+                                    let scalar_ok = !is_suffix_override
+                                        || verify_exhaustive_scalar(
+                                            candidate.n,
+                                            &candidate.as_pairs(),
+                                        )
+                                        .is_ok();
+                                    if scalar_ok {
+                                        found_net = Some(candidate);
+                                        final_status = LnsStatus::Improved;
+                                        break;
+                                    }
                                 }
                             }
                             LnsMode::ReduceDepth { .. } => {
                                 if new_depth < old_depth
                                     || (new_depth <= old_depth && new_size < old_size)
                                 {
-                                    found_net = Some(candidate);
-                                    final_status = LnsStatus::Improved;
-                                    break;
+                                    let scalar_ok = !is_suffix_override
+                                        || verify_exhaustive_scalar(
+                                            candidate.n,
+                                            &candidate.as_pairs(),
+                                        )
+                                        .is_ok();
+                                    if scalar_ok {
+                                        found_net = Some(candidate);
+                                        final_status = LnsStatus::Improved;
+                                        break;
+                                    }
                                 }
                             }
                             LnsMode::CompressDepth { target_delta, .. } => {
@@ -1774,7 +1959,8 @@ pub fn optimize_window_with_selector(
 
     // Phase B: Warm assumption-based `reduce -> neutral` jump inside the SAME incremental solver!
     // Triggered only when Phase A closed UNSAT quickly AND the cardinality assumption caused UNSAT.
-    if final_status == LnsStatus::Unsat && topo.card_warm_neutral_armed {
+    let phase_a_unsat = final_status == LnsStatus::Unsat;
+    if phase_a_unsat && topo.card_warm_neutral_armed {
         let gate_ms = cfg.warm_neutral_after_unsat_ms.unwrap_or(0);
         let elapsed_a = start.elapsed().as_secs_f64() * 1000.0;
         let assump_caused_unsat = topo
@@ -1945,20 +2131,29 @@ pub fn optimize_window_with_selector(
         (old_size, old_depth)
     };
 
-    LnsResult {
-        status: final_status,
-        network: found_net,
-        old_size,
-        new_size,
-        old_depth,
-        new_depth,
-        window_k: win.window_k,
-        active_wires: win.active_wires.len(),
-        op_size,
-        failing_ps_count,
-        final_test_count: tested_set.len(),
-        telemetry,
-    }
+    let orig_suffix_ret = (phase_a_unsat && !is_suffix_override && !win.suffix.is_empty())
+        .then_some(win.suffix);
+
+    (
+        LnsResult {
+            status: final_status,
+            network: found_net,
+            old_size,
+            new_size,
+            old_depth,
+            new_depth,
+            window_k: win.window_k,
+            active_wires: win.active_wires.len(),
+            op_size,
+            failing_ps_count,
+            final_test_count: tested_set.len(),
+            knuth_orbit_attempted: 0,
+            knuth_orbit_hit: false,
+            telemetry,
+        },
+        phase_a_unsat,
+        orig_suffix_ret,
+    )
 }
 
 /// Generates overlapping comparator-slice windows with stride `len / 2` (min 1).
@@ -2183,6 +2378,8 @@ fn skipped_result(net: &Network) -> LnsResult {
         op_size: 0,
         failing_ps_count: 0,
         final_test_count: 0,
+        knuth_orbit_attempted: 0,
+        knuth_orbit_hit: false,
         telemetry: SatTelemetry::default(),
     }
 }
