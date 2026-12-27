@@ -20,14 +20,16 @@ use std::time::Instant;
 use sortnet::baselines::{builtin_network, load_known_best_json};
 use sortnet::cegar_select::CegarSelector;
 use sortnet::lns_sat::{
-    LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry, optimize_window_with_options,
+    LateConeConfig, LnsConfig, LnsMode, LnsStatus, WindowEncoding, WindowGeometry,
+    count_wire_subset_crossings, generate_late_wire_cones, optimize_window_with_options,
     optimize_window_with_selector, optimize_window_with_suffix_override,
 };
 use sortnet::marathon::{
-    MapElitesArchive, MarathonConfig, MarathonMode, MarathonTarget, SelfDualPolicy,
-    build_marathon_windows_for_mode, check_single_wire_projections, compute_map_elites_descriptor,
-    is_marathon_improvement, map_elites_capacity_for_n, run_split_ccd_marathon,
-    should_run_n20_projection_watch, verify_record_double,
+    MapElitesArchive, MarathonConfig, MarathonMode, MarathonP5Options, MarathonTarget,
+    SelfDualPolicy, build_marathon_windows_for_mode, build_marathon_windows_full,
+    check_single_wire_projections, compute_map_elites_descriptor, is_marathon_improvement,
+    map_elites_capacity_for_n, run_split_ccd_marathon, should_run_n20_projection_watch,
+    verify_record_double,
 };
 use sortnet::network::{
     Comparator, Network, apply_comparators_u32, apply_perm_u32, canonicalize_suffix_slice,
@@ -815,5 +817,252 @@ fn p4c_marathon_compress_depth_helpers_and_end_to_end() {
         assert_double_valid(&found_net, &format!("marathon CompressDepth delta={delta}"));
 
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+}
+
+// ============================================================================
+// P5b: Late `WireSubset` Cones (`L5..end`, crossings <= 5)
+// ============================================================================
+
+#[test]
+fn p5b_late_cones_invariants_start_layer_and_crossings() {
+    // Hard floor test: depth=5 network must yield ZERO cones even if min_start_layer=0.
+    let n6 = builtin_network(6).expect("builtin N=6");
+    assert_eq!(n6.depth(), 5);
+    let empty = generate_late_wire_cones(
+        &n6,
+        &LateConeConfig {
+            min_start_layer: 0,
+            ..LateConeConfig::default()
+        },
+    );
+    assert!(empty.is_empty(), "depth-5 network must produce zero L5+ cones");
+
+    // Attempt to pass min_start_layer=0 on real N18/N19/N20 records: hard floor MUST enforce >= 5.
+    let cfg = LateConeConfig {
+        min_start_layer: 0,
+        min_span: 5,
+        max_span: 7,
+        min_wires: 8,
+        max_wires: 12,
+        max_crossings: 5,
+        min_inside: 10,
+        max_cones: 8,
+    };
+    for id in ["N20L93D11", "N19L86D11", "N18L77D12", "N18L78D11"] {
+        let net = load_baseline(id);
+        let cones = generate_late_wire_cones(&net, &cfg);
+        assert!(
+            !cones.is_empty(),
+            "{id}: expected at least one late L5+ low-cut cone (cross <= 5)"
+        );
+        let mut seen = HashSet::new();
+        for geom in &cones {
+            match geom {
+                WindowGeometry::WireSubset {
+                    start_layer,
+                    end_layer,
+                    wires,
+                } => {
+                    assert!(
+                        *start_layer >= 5,
+                        "{id}: VIOLATED L5+ hard floor (start_layer={start_layer})"
+                    );
+                    assert!(
+                        *end_layer <= net.depth(),
+                        "{id}: end_layer={end_layer} > depth={}",
+                        net.depth()
+                    );
+                    let span = end_layer - start_layer;
+                    assert!(
+                        (cfg.min_span..=cfg.max_span).contains(&span),
+                        "{id}: span={span} outside [{}..={}]",
+                        cfg.min_span,
+                        cfg.max_span
+                    );
+                    assert!(
+                        (cfg.min_wires..=cfg.max_wires).contains(&wires.len()),
+                        "{id}: |W|={} outside [{}..={}]",
+                        wires.len(),
+                        cfg.min_wires,
+                        cfg.max_wires
+                    );
+                    let (inside, cross) =
+                        count_wire_subset_crossings(&net, *start_layer, *end_layer, wires);
+                    assert!(
+                        cross <= cfg.max_crossings,
+                        "{id}: crossing count {cross} > max_crossings {}",
+                        cfg.max_crossings
+                    );
+                    assert!(
+                        inside >= cfg.min_inside,
+                        "{id}: inside count {inside} < min_inside {}",
+                        cfg.min_inside
+                    );
+                    let mut sorted = wires.clone();
+                    sorted.sort_unstable();
+                    assert!(
+                        seen.insert((*start_layer, *end_layer, sorted)),
+                        "{id}: duplicate cone emitted"
+                    );
+                }
+                other => panic!("{id}: expected WireSubset cone, got {other:?}"),
+            }
+        }
+        println!("[p5b] {id}: generated {} valid L5+ cones (cross <= 5)", cones.len());
+    }
+
+    // Marathon scheduling invariant: late cones append strictly below 3L window priority,
+    // with SymmetryMode::None and self_dual == false.
+    let n19 = load_baseline("N19L86D11");
+    let mut p5_cones = MarathonP5Options::default();
+    p5_cones.late_cones = true;
+    p5_cones.late_cones_max = 2;
+    let sched = build_marathon_windows_full(
+        &n19,
+        &[3],
+        SelfDualPolicy::Off,
+        0xBEEF,
+        25,
+        MarathonMode::ReduceSize,
+        p5_cones,
+    );
+    let first_cone_idx = sched
+        .iter()
+        .position(|w| matches!(w.geom, WindowGeometry::WireSubset { .. }))
+        .expect("expected scheduled late cone when late_cones=true");
+    assert!(first_cone_idx > 0, "3L windows must precede late cones");
+    for w in &sched[first_cone_idx..] {
+        if let WindowGeometry::WireSubset { start_layer, .. } = w.geom {
+            assert!(start_layer >= 5);
+            assert!(!w.self_dual);
+        }
+    }
+    let min_3l_prio = sched
+        .iter()
+        .filter(|w| matches!(w.geom, WindowGeometry::LayerSlice { .. }))
+        .map(|w| w.priority)
+        .min()
+        .unwrap();
+    let max_cone_prio = sched
+        .iter()
+        .filter(|w| matches!(w.geom, WindowGeometry::WireSubset { .. }))
+        .map(|w| w.priority)
+        .max()
+        .unwrap();
+    assert!(
+        max_cone_prio < min_3l_prio,
+        "late cones must have strictly lower priority than 3L windows ({max_cone_prio} >= {min_3l_prio})"
+    );
+}
+
+#[test]
+fn p5b_late_cones_soundness_and_fixed_crossings_preserved() {
+    let mut selector = CegarSelector::new();
+    for id in ["N19L86D11", "N20L93D11"] {
+        let net = load_baseline(id);
+        let cones = generate_late_wire_cones(
+            &net,
+            &LateConeConfig {
+                max_cones: 1,
+                ..LateConeConfig::default()
+            },
+        );
+        let geom = cones.first().expect("expected at least one late cone").clone();
+        let (sl, el, wires) = match &geom {
+            WindowGeometry::WireSubset {
+                start_layer,
+                end_layer,
+                wires,
+            } => (*start_layer, *end_layer, wires.clone()),
+            _ => unreachable!(),
+        };
+        assert!(sl >= 5);
+
+        let orig_layers = compute_layers(net.n, &net.comparators);
+        let mut wmask = vec![false; net.n];
+        for &w in &wires {
+            wmask[w as usize] = true;
+        }
+        let mut orig_fixed_gates: Vec<Comparator> = Vec::new();
+        for layer in &orig_layers[sl..el] {
+            for &c in layer {
+                if !(wmask[c.i as usize] && wmask[c.j as usize]) {
+                    orig_fixed_gates.push(c);
+                }
+            }
+        }
+        orig_fixed_gates.sort();
+
+        // Check both NeutralJump (forces candidate verification + fixed-crossing preservation)
+        // and ReduceSize under SymmetryMode::StrictSelfDual (must safely downgrade to None).
+        let cfg_neut = LnsConfig {
+            mode: LnsMode::NeutralJump,
+            encoding: WindowEncoding::Layer,
+            max_depth_limit: Some(net.depth()),
+            initial_seeds: 24,
+            batch_size: 12,
+            round_timeout_ms: 3_000,
+            portfolio_threads: 1,
+            portfolio_timeout_ms: 3_000,
+            window_timeout_ms: 3_000,
+            ..LnsConfig::default()
+        };
+        let res_neut = optimize_window_with_selector(
+            &net,
+            &geom,
+            &cfg_neut,
+            0,
+            false,
+            &mut selector,
+        );
+        assert!(
+            res_neut.status != LnsStatus::Unsat || res_neut.telemetry.conflicts > 0,
+            "{id}: late cone NeutralJump produced trivial 0-conflict UNSAT"
+        );
+        if let Some(ref cand) = res_neut.network {
+            assert_double_valid(cand, &format!("{id} late cone NeutralJump"));
+            // Confirm every original fixed crossing/outside comparator survives in the candidate
+            // (exact count when prune_redundant did not delete a redundant gate).
+            if cand.size() == net.size() {
+                for &fg in &orig_fixed_gates {
+                    let orig_cnt = orig_fixed_gates.iter().filter(|&&x| x == fg).count();
+                    let cand_cnt = cand.comparators.iter().filter(|&&x| x == fg).count();
+                    assert!(
+                        cand_cnt >= orig_cnt,
+                        "{id}: fixed crossing/outside gate {fg:?} dropped/altered (orig={orig_cnt}, cand={cand_cnt})"
+                    );
+                }
+            }
+        }
+
+        // Verify StrictSelfDual passed to a WireSubset cone is safely downgraded to None.
+        let mut cfg_red = cfg_neut;
+        cfg_red.mode = LnsMode::ReduceSize { target_drop: 1 };
+        cfg_red.window_timeout_ms = 2_000;
+        cfg_red.round_timeout_ms = 2_000;
+        let res_sd = optimize_window_with_selector(
+            &net,
+            &geom,
+            &cfg_red,
+            0,
+            true,
+            &mut selector,
+        );
+        assert!(
+            res_sd.status != LnsStatus::Unsat || res_sd.telemetry.conflicts > 0,
+            "{id}: late cone StrictSelfDual produced trivial 0-conflict UNSAT"
+        );
+        if let Some(ref cand) = res_sd.network {
+            assert_double_valid(cand, &format!("{id} late cone StrictSelfDual"));
+        }
+        println!(
+            "[p5b] {id} cone L{sl}..{el} |W|={}: neut={:?} (c={}) red_sd={:?} (c={})",
+            wires.len(),
+            res_neut.status,
+            res_neut.telemetry.conflicts,
+            res_sd.status,
+            res_sd.telemetry.conflicts
+        );
     }
 }
